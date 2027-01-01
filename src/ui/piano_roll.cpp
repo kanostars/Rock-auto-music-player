@@ -4,6 +4,7 @@
 #include "app/preferences.h"
 #include <QApplication>
 #include <QContextMenuEvent>
+#include <QHash>
 #include <QMenu>
 #include <QKeyEvent>
 #include <QKeySequence>
@@ -57,9 +58,25 @@ PianoRoll::PianoRoll(QWidget* parent):QAbstractScrollArea(parent) {
         bar->setValue(bar->value()+delta);updateGesture(lastPointer_);
     });
 }
+void PianoRoll::setRulerControl(QWidget* control) {
+    if(rulerControl_&&rulerControl_!=control)rulerControl_->hide();
+    rulerControl_=control;
+    gutter_=control?108:92;
+    if(control){
+        control->setParent(viewport());
+        control->setGeometry(5,6,gutter_-10,top_-12);
+        control->show();
+    }
+    updateRange();viewport()->update();
+}
 void PianoRoll::setMusic(std::shared_ptr<const Song> song,std::shared_ptr<const Conversion> result) {
     cancelGesture();
-    song_=std::move(song);result_=std::move(result);selection_.clear();selected_=-1;rebuildBars();updateRange();viewport()->update();
+    if(song!=song_)selection_.clear();
+    song_=std::move(song);result_=std::move(result);
+    rebuildBars();updateRange();
+    // Source IDs survive a conversion. Reuse the tree on every edit, dropping
+    // only notes which have since become hidden or invalid.
+    selectSources(std::move(selection_));
 }
 void PianoRoll::setPracticeMode(bool enabled,const Settings& settings){
     if(practiceMode_!=enabled){
@@ -150,10 +167,12 @@ void PianoRoll::setPlayhead(double seconds,bool follow) {
 void PianoRoll::selectSource(int source,bool reveal) {
     selectSources({source},reveal);
 }
-void PianoRoll::selectSources(const std::set<int>& sources,bool reveal) {
-    selection_.clear();
-    if(practiceMode_){selected_=-1;viewport()->update();return;}
-    for(int source:sources)if(result_&&source>=0&&source<static_cast<int>(result_->notes.size())&&visibleNote(result_->notes[source]))selection_.insert(source);
+void PianoRoll::selectSources(std::set<int> sources,bool reveal) {
+    if(practiceMode_||!result_)sources.clear();
+    else std::erase_if(sources,[this](int source){
+        return source<0||source>=static_cast<int>(result_->notes.size())||!visibleNote(result_->notes[source]);
+    });
+    selection_=std::move(sources);
     selected_=selection_.empty()?-1:*selection_.begin();
     if(reveal&&selected_>=0) {
         double start=result_->notes[selected_].start;
@@ -201,39 +220,89 @@ void PianoRoll::paintEvent(QPaintEvent*) {
     }
     p.save();p.setClipRect(gutter_,top_,w-gutter_,h-top_);
     int count=0;
-    auto drawNote=[&](const MappedNote& n) {
-        auto rect=noteRect(n);
-        if(rect.right()<gutter_||rect.left()>w) return;
+    auto paintNote=[&](QPainter& painter,const MappedNote& n,const QRectF& rect,bool selected) {
         const bool skipped=n.target<0||n.mapping==Mapping::Skipped||n.mapping==Mapping::ConflictSkipped;
         QColor color=practiceMode_?Theme::color("#189e91"):skipped?Theme::color("#b7c1cb"):trackColor(song_->notes[n.source].track);
         // Selection brightens the fill; its outline remains reserved for mapping status.
-        if(selection_.contains(n.source))color=color.lighter(115);
+        if(selected)color=color.lighter(115);
         QPen border(Qt::NoPen);
         if(!practiceMode_&&!skipped){
             if(n.conflict)border=QPen(QColor("#ed4545"),2.5);
             else if(n.mapping==Mapping::Edited)border=QPen(QColor("#355ee8"),2.5);
             else if(n.mapping==Mapping::Approximate)border=QPen(QColor("#f2c94c"),2.5);
         }
-        p.setBrush(color);p.setPen(border);
-        p.drawRoundedRect(rect,4,4);
+        painter.setBrush(color);painter.setPen(border);
+        painter.drawRoundedRect(rect,4,4);
         if(rect.width()>19) {
-            p.setPen(Qt::white);p.setFont(QFont("Segoe UI",9,QFont::DemiBold));
+            painter.setPen(Qt::white);painter.setFont(QFont("Segoe UI",9,QFont::DemiBold));
             QString text=n.target>=0?QString(QChar(practiceMode_?practiceKeys_[n.target]:keys[n.target])):QString::fromStdString(pitchName(song_->notes[n.source].pitch));
-            p.drawText(rect.adjusted(selection_.contains(n.source)?10:5,0,-6,0),Qt::AlignVCenter|Qt::AlignLeft,text);
+            painter.drawText(rect.adjusted(selected?10:5,0,-6,0),Qt::AlignVCenter|Qt::AlignLeft,text);
         }
-        if(selection_.contains(n.source)&&n.target>=0&&!deleteMode_&&editingEnabled_) {
-            auto [leftHandle,rightHandle]=handles(n);
-            p.setBrush(Qt::white);p.setPen(QPen(Theme::color("#203d4e"),1));
-            p.drawRoundedRect(leftHandle,1,1);p.drawRoundedRect(rightHandle,1,1);
+        if(selected&&n.target>=0&&!deleteMode_&&editingEnabled_) {
+            auto [leftHandle,rightHandle]=handles(rect);
+            painter.setBrush(Qt::white);painter.setPen(QPen(Theme::color("#203d4e"),1));
+            painter.drawRoundedRect(leftHandle,1,1);painter.drawRoundedRect(rightHandle,1,1);
         }
     };
-    if(result_) for(const auto& n:result_->notes) {
+    // At fit-to-window zoom, thousands of strikes can have the same
+    // four-pixel minimum width. Rasterize each style (including selection
+    // handles) once per paint pass. Keep the original source order and hit
+    // geometry, and never reuse a glyph across zoom, DPI or theme changes.
+    const double scale=viewport()->devicePixelRatioF();
+    const double right=left+(w-gutter_)/pixels_,margin=4.0/pixels_;
+    struct LastGlyph {int column{};quint64 style{};};
+    std::array<LastGlyph,keys.size()+1> last{}; // index zero is the skipped lane
+    QHash<quint64,QPixmap> glyphs;
+    auto drawNote=[&](const MappedNote& n,bool selected) {
+        if(n.start>right||n.start+n.duration<left-margin)return;
+        const auto rect=noteRect(n);
+        if(rect.right()<gutter_||rect.left()>w)return;
+        auto& previous=last[n.target+1];
+        if(n.duration*pixels_*scale>=1||result_->notes.size()<=static_cast<size_t>(w)){
+            previous={};
+            paintNote(p,n,rect,selected);
+            return;
+        }
+        const int column=qRound(rect.left()*scale);
+        // Low byte encodes mapping and decoration, with zero reserved for an empty lane.
+        const quint64 style=(quint64(song_->notes[n.source].track)<<8)|
+            (quint64(n.mapping)<<3)|(n.conflict?4:0)|(selected?2:0)|1;
+        if(previous.column==column&&previous.style==style)return;
+        previous={column,style};
+        auto& glyph=glyphs[style];
+        const QPointF pad(selected?8:2,2);
+        if(glyph.isNull()){
+            glyph=QPixmap(qCeil((rect.width()+2*pad.x())*scale),qCeil((rect.height()+2*pad.y())*scale));
+            glyph.setDevicePixelRatio(scale);
+            glyph.fill(Qt::transparent);
+            QPainter cached(&glyph);
+            cached.setRenderHint(QPainter::Antialiasing);
+            cached.translate(pad-rect.topLeft());
+            paintNote(cached,n,rect,selected);
+        }
+        p.drawPixmap(rect.topLeft()-pad,glyph);
+    };
+    // Muted parts are visual context only, underneath the playable notes.
+    // Keep them out of hit testing, selection and practice mode.
+    if(!practiceMode_&&result_&&result_->excluded){
+        p.save();p.setOpacity(.22);
+        for(const auto& n:result_->notes){
+            if(n.soloPreviewTarget<0||(filter_>=0&&song_->notes[n.source].track!=filter_))continue;
+            auto muted=n;muted.target=n.soloPreviewTarget;
+            drawNote(muted,false);++count;
+        }
+        p.restore();
+    }
+    auto selected=selection_.begin();
+    if(result_)for(const auto& n:result_->notes) {
         if(!visibleNote(n))continue;
-        ++count;if(!selection_.contains(n.source))drawNote(n);
+        ++count;
+        while(selected!=selection_.end()&&*selected<n.source)++selected;
+        if(selected==selection_.end()||*selected!=n.source)drawNote(n,false);
     }
     if(result_)for(int id:selection_)if(visibleNote(result_->notes[id]))
-        if(!isEditing()||gesture_==Gesture::Box||draggingRange()||!editable(id))drawNote(result_->notes[id]);
-    if(isEditing()&&gesture_!=Gesture::Box&&!draggingRange())for(const auto& n:previews_)drawNote(n);
+        if(!isEditing()||gesture_==Gesture::Box||draggingRange()||!editable(id))drawNote(result_->notes[id],true);
+    if(isEditing()&&gesture_!=Gesture::Box&&!draggingRange())for(const auto& n:previews_)drawNote(n,true);
     if(gesture_==Gesture::Box&&dragMoved_) {
         p.setBrush(QColor(53,94,232,30));p.setPen(QPen(Theme::color("#355ee8"),1,Qt::DashLine));p.drawRect(selectionRect());
     }
@@ -272,7 +341,7 @@ void PianoRoll::paintEvent(QPaintEvent*) {
     }
     p.fillRect(0,0,gutter_,h,Theme::color("#f6f9fa"));
     p.setPen(Theme::color("#83949f"));p.setFont(QFont("Microsoft YaHei UI",9));
-    p.drawText(QRect(16,9,70,24),Qt::AlignVCenter,"按键 / 音高");
+    if(!rulerControl_)p.drawText(QRect(16,9,70,24),Qt::AlignVCenter,"按键 / 音高");
     for(int r=0;r<(practiceMode_?9:10);++r) {
         QRect rr(0,top_+r*rh,gutter_,rh);
         if(r<9) {
@@ -280,7 +349,7 @@ void PianoRoll::paintEvent(QPaintEvent*) {
             p.setPen(Theme::color("#203d4e"));p.setFont(QFont("Segoe UI",12,QFont::Bold));
             p.drawText(rr.adjusted(20,0,0,0),Qt::AlignVCenter,QString(QChar(practiceMode_?practiceKeys_[i]:keys[i])));
             p.setPen(Theme::color("#8495a0"));p.setFont(QFont("Segoe UI",9));
-            p.drawText(rr.adjusted(50,0,0,0),Qt::AlignVCenter,QString::fromStdString(pitchName(pitches[i])));
+            p.drawText(rr.adjusted(gutter_-42,0,0,0),Qt::AlignVCenter,QString::fromStdString(pitchName(pitches[i])));
         } else {p.setPen(Theme::color("#93a0aa"));p.setFont(QFont("Microsoft YaHei UI",9));p.drawText(rr,Qt::AlignCenter,"已跳过");}
     }
     p.setPen(Theme::color("#e2eaed"));p.drawLine(gutter_-1,0,gutter_-1,h);
@@ -306,16 +375,19 @@ bool PianoRoll::event(QEvent* e) {
 }
 void PianoRoll::resizeEvent(QResizeEvent* e) {cancelGesture();QAbstractScrollArea::resizeEvent(e);updateRange();}
 int PianoRoll::hit(const QPointF& point) const {
-    if(!result_ || point.x()<gutter_) return -1;
-    for(int id:selection_)if(visibleNote(result_->notes[id])) {
-        if(noteRect(result_->notes[id]).contains(point))return id;
+    if(!result_||point.x()<gutter_||point.y()<top_)return -1;
+    const int target=8-static_cast<int>((point.y()-top_)/rowHeight());
+    // The note and its resize handles stay within the same pitch lane.
+    for(int id:selection_)if(result_->notes[id].target==target&&visibleNote(result_->notes[id])) {
+        const auto rect=noteRect(result_->notes[id]);
+        if(rect.contains(point))return id;
         if(editable(id)&&!deleteMode_&&editingEnabled_) {
-            auto [left,right]=handles(result_->notes[id]);
+            auto [left,right]=handles(rect);
             if(left.adjusted(-2,-2,2,2).contains(point)||right.adjusted(-2,-2,2,2).contains(point))return id;
         }
     }
     for(auto it=result_->notes.rbegin();it!=result_->notes.rend();++it)
-        if(visibleNote(*it)&&noteRect(*it).contains(point)) return it->source;
+        if(it->target==target&&visibleNote(*it)&&noteRect(*it).contains(point)) return it->source;
     return -1;
 }
 void PianoRoll::mousePressEvent(QMouseEvent* e) {
@@ -352,7 +424,7 @@ void PianoRoll::mousePressEvent(QMouseEvent* e) {
         emit editStarted();
         if(deleteMode_) {emit deleteRequested();return;}
         if(editable(id)) {
-            gesture_=partAt(id,e->position());originals_.clear();
+            gesture_=partAt(id,e->position());originals_.clear();originals_.reserve(selection_.size());
             for(int source:selection_)if(editable(source))originals_.push_back(result_->notes[source]);
             previews_=originals_;
             pressPosition_=lastPointer_=e->position();pressOffset_=horizontalScrollBar()->value();dragMoved_=false;
@@ -412,8 +484,8 @@ void PianoRoll::wheelEvent(QWheelEvent* e) {
 bool PianoRoll::editable(int source) const {
     return !practiceMode_&&editingEnabled_&&result_&&source>=0&&source<static_cast<int>(result_->notes.size())&&visibleNote(result_->notes[source])&&result_->notes[source].target>=0;
 }
-std::pair<QRectF,QRectF> PianoRoll::handles(const MappedNote& note) const {
-    auto rect=noteRect(note);double y=rect.center().y()-4;
+std::pair<QRectF,QRectF> PianoRoll::handles(const QRectF& rect) {
+    double y=rect.center().y()-4;
     if(rect.width()<18)return {{rect.left()-7,y,5,8},{rect.right()+2,y,5,8}};
     return {{rect.left()+1,y,4,8},{rect.right()-5,y,4,8}};
 }
@@ -421,7 +493,7 @@ PianoRoll::Gesture PianoRoll::partAt(int source,const QPointF& point) const {
     if(!editable(source))return Gesture::None;
     const auto& note=result_->notes[source];auto rect=noteRect(note);
     if(selection_.contains(source)) {
-        auto [left,right]=handles(note);
+        auto [left,right]=handles(rect);
         if(left.adjusted(-2,-3,2,3).contains(point))return Gesture::LeftEdge;
         if(right.adjusted(-2,-3,2,3).contains(point))return Gesture::RightEdge;
     }
@@ -454,7 +526,7 @@ void PianoRoll::updateGesture(const QPointF& point) {
     if(gesture_==Gesture::Box) {
         lastPointer_=point;selection_=additiveBox_?selectionBefore_:std::set<int>{};
         const auto box=selectionRect();
-        for(const auto& n:result_->notes)if(visibleNote(n)&&box.intersects(noteRect(n)))selection_.insert(n.source);
+        for(const auto& n:result_->notes)if(visibleNote(n)&&box.intersects(noteRect(n)))selection_.insert(selection_.end(),n.source);
         notifySelection();return;
     }
     previews_=originals_;
@@ -499,7 +571,7 @@ void PianoRoll::mouseReleaseEvent(QMouseEvent* e) {
         if(seek)emit seekRequested(std::clamp((e->position().x()-gutter_+horizontalScrollBar()->value())/pixels_,0.0,result_->duration));
         return;
     }
-    auto notes=previews_;bool commit=false;
+    auto notes=std::move(previews_);bool commit=false;
     for(size_t i=0;i<notes.size();++i)if(dragMoved_&&
         (std::abs(notes[i].start-originals_[i].start)>1e-9||std::abs(notes[i].duration-originals_[i].duration)>1e-9||notes[i].target!=originals_[i].target))commit=true;
     cancelGesture();
@@ -528,7 +600,7 @@ void PianoRoll::keyPressEvent(QKeyEvent* e) {
     if(matchesShortcut(ShortcutAction::CancelEdit,e)&&addMode_){setAddMode(false);e->accept();return;}
     if(matchesShortcut(ShortcutAction::CancelEdit,e)){selection_.clear();notifySelection();e->accept();return;}
     if(matchesShortcut(ShortcutAction::SelectAll,e)&&result_&&!isEditing()) {
-        selection_.clear();for(const auto& n:result_->notes)if(visibleNote(n))selection_.insert(n.source);
+        selection_.clear();for(const auto& n:result_->notes)if(visibleNote(n))selection_.insert(selection_.end(),n.source);
         notifySelection();e->accept();return;
     }
     const bool up=matchesShortcut(ShortcutAction::PitchUp,e),down=matchesShortcut(ShortcutAction::PitchDown,e);

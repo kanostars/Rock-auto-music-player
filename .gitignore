@@ -12,3 +12,4 @@ tools/audio-extraction/obj/
 .env.*
 !.env.example
 *.rockproj
+/tests/

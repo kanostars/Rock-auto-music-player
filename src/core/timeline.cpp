@@ -97,13 +97,27 @@ void insertBlankRange(Song& song,NoteEdits& edits,int first,int last){
 }
 Conversion playbackRange(const Conversion& source,double start,double end,const Settings& settings){
     auto result=source;result.duration=end;result.conflicts=0;
-    std::map<std::pair<int,int>,double> strikes;
-    for(auto& n:result.notes){n.conflict=false;
+    // This path also runs for every live solo click. Keep the common ordered
+    // case linear and avoid allocating a map node for each strike.
+    std::vector<const MappedNote*> strikes;
+    strikes.reserve(result.notes.size());
+    for(auto& n:result.notes){
+        n.conflict=false;
         // No strikes or sample tails originating outside the selected interval.
         if(n.start+1e-9<start||n.start>=end){n.target=-1;continue;}
-        if(n.target>=0){n.duration=std::min(n.duration,end-n.start);strikes[{n.startTick,n.target}]=n.start;}}
+        if(n.target>=0){n.duration=std::min(n.duration,end-n.start);strikes.push_back(&n);}
+    }
+    auto earlier=[](const MappedNote* a,const MappedNote* b){return a->startTick<b->startTick;};
+    if(!std::is_sorted(strikes.begin(),strikes.end(),earlier))std::sort(strikes.begin(),strikes.end(),earlier);
     std::array<double,9> last;last.fill(-1e100);
-    for(auto [key,time]:strikes){if(time-last[key.second]+1e-9<(settings.holdMs+settings.gapMs)/1000.0)++result.conflicts;last[key.second]=time;}
+    std::array<int,9> tick;tick.fill(-1);
+    const double gap=(settings.holdMs+settings.gapMs)/1000.0;
+    for(const auto* strike:strikes){
+        const int key=strike->target;
+        if(tick[key]==strike->startTick)continue;
+        if(strike->start-last[key]+1e-9<gap)++result.conflicts;
+        tick[key]=strike->startTick;last[key]=strike->start;
+    }
     return result;
 }
 }

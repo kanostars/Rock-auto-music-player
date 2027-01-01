@@ -1,6 +1,7 @@
 #pragma once
 #include "core/music.h"
 #include <QAbstractScrollArea>
+#include <QPointer>
 #include <QTimer>
 #include <memory>
 #include <set>
@@ -11,6 +12,7 @@ class PianoRoll : public QAbstractScrollArea {
     Q_OBJECT
 public:
     explicit PianoRoll(QWidget* parent=nullptr);
+    void setRulerControl(QWidget* control);
     void setMusic(std::shared_ptr<const Song> song, std::shared_ptr<const Conversion> result);
     void setPracticeMode(bool enabled,const Settings& settings={});
     void setPracticeKeys(const std::array<int,9>& keyLabels);
@@ -20,7 +22,7 @@ public:
     void setPlayhead(double seconds, bool follow=false);
     void setPlaybackRange(double first,double last){rangeStart_=first;rangeEnd_=last;viewport()->update();}
     void selectSource(int source, bool reveal=true);
-    void selectSources(const std::set<int>& sources, bool reveal=false);
+    void selectSources(std::set<int> sources, bool reveal=false);
     const std::set<int>& selectedSources() const {return selection_;}
     void setDeleteMode(bool enabled);
     void setAddMode(bool enabled);
@@ -54,6 +56,7 @@ protected:
     void contextMenuEvent(QContextMenuEvent*) override;
     void wheelEvent(QWheelEvent*) override;
 private:
+    QPointer<QWidget> rulerControl_;
     std::shared_ptr<const Song> song_;
     std::shared_ptr<const Conversion> result_;
     int filter_{-1}, selected_{-1};
@@ -73,7 +76,8 @@ private:
     struct BarSegment {double first{},last{},length{};quint64 number{1};};
     std::vector<BarSegment> bars_;
     QTimer dragScroll_;
-    static constexpr int gutter_=92, top_=44;
+    static constexpr int top_=44;
+    int gutter_{92};
     int rowHeight() const;
     QRectF noteRect(const MappedNote& n) const;
     int hit(const QPointF& point) const;
@@ -82,7 +86,7 @@ private:
     Gesture partAt(int source, const QPointF& point) const;
     Gesture rangePartAt(const QPointF& point) const;
     bool draggingRange() const{return gesture_==Gesture::RangeLeft||gesture_==Gesture::RangeRight;}
-    std::pair<QRectF,QRectF> handles(const MappedNote& note) const;
+    static std::pair<QRectF,QRectF> handles(const QRectF& rect);
     void updateGesture(const QPointF& point);
     void cancelGesture();
     void notifySelection();

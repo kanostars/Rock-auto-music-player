@@ -14,10 +14,20 @@ struct Note {
     // when it has no NoteEdit (e.g. after undo); it never affects octave fitting.
     bool added{};
     bool derived{}; // Split continuation: do not count twice in octave fitting.
+    bool operator==(const Note&) const = default;
 };
-struct Track { std::string name; int source{}, channel{}, count{}; };
-struct Tempo { int tick{}, micros{500000}; double seconds{}; };
-struct TimeSignature { int tick{}, numerator{4}, denominator{4}; };
+struct Track {
+    std::string name; int source{}, channel{}, count{};
+    bool operator==(const Track&) const = default;
+};
+struct Tempo {
+    int tick{}, micros{500000}; double seconds{};
+    bool operator==(const Tempo&) const = default;
+};
+struct TimeSignature {
+    int tick{}, numerator{4}, denominator{4};
+    bool operator==(const TimeSignature&) const = default;
+};
 struct Song {
     int ppq{}, format{}, endTick{};
     std::vector<Track> tracks;
@@ -26,12 +36,14 @@ struct Song {
     std::vector<std::string> warnings;
     double secondsAt(int tick) const;
     std::vector<TimeSignature> timeSignatures{{0,4,4}};
+    bool operator==(const Song&) const = default;
 };
 struct Settings {
     bool nearest{true}, fixedTempo{false}, autoTranspose{true};
     double bpm{120}, speed{1};
     int holdMs{30}, gapMs{20};
     std::vector<bool> enabled, solo;
+    bool operator==(const Settings&) const = default;
 };
 // Overrides are stored in source ticks so tempo/speed changes also scale edits.
 // Source IDs remain stable; deleting a note never erases the original MIDI data.
@@ -49,6 +61,8 @@ struct MappedNote {
     double start{}, duration{};
     bool conflict{};
     int startTick{}, endTick{};
+    // Display-only lane for a participating track muted by solo. target stays -1.
+    int soloPreviewTarget{-1};
 };
 struct Conversion {
     std::vector<MappedNote> notes;

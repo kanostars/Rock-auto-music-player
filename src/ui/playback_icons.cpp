@@ -58,6 +58,11 @@ QIcon renderedIcon(PlaylistIcon kind,bool light){
         }else if(kind==PlaylistIcon::Volume){
             QPainterPath path;path.moveTo(3,9);path.lineTo(7,9);path.lineTo(12,5);path.lineTo(12,19);path.lineTo(7,15);path.lineTo(3,15);path.closeSubpath();p.drawPath(path);
             p.drawArc(QRectF(10,6,10,12),-60*16,120*16);p.drawArc(QRectF(10,3,16,18),-60*16,120*16);
+        }else if(kind==PlaylistIcon::Refresh){
+            p.drawArc(QRectF(3,3,18,18),20*16,140*16);
+            p.drawArc(QRectF(3,3,18,18),200*16,140*16);
+            line(20.5,3,20.5,9);line(20.5,9,14.5,9);
+            line(3.5,21,3.5,15);line(3.5,15,9.5,15);
         }else if(kind==PlaylistIcon::Opacity){
             p.drawEllipse(QRectF(4,4,16,16));
             QPainterPath half;half.moveTo(12,4);half.arcTo(QRectF(4,4,16,16),90,180);half.closeSubpath();p.fillPath(half,p.pen().color());

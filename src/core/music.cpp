@@ -278,25 +278,38 @@ Conversion convert(const Song& song,const Settings& s,const NoteEdits& edits) {
     }
     auto time=[&](int tick){return (s.fixedTempo?double(tick)/song.ppq*60.0/s.bpm:song.secondsAt(tick))/s.speed;};
     out.duration=time(song.endTick);
-    std::map<std::pair<int,int>,std::vector<size_t>> groups;
+    out.notes.reserve(song.notes.size());
+    // Keep source order for the editor. Sort only playable indices, and only
+    // when the MIDI or an edit places strikes out of chronological order.
+    std::vector<size_t> strikes;
+    strikes.reserve(song.notes.size());
+    auto edit=edits.begin();
     for(size_t i=0;i<song.notes.size();++i) {
         const auto& n=song.notes[i];
         MappedNote m; m.source=static_cast<int>(i);m.startTick=n.start;m.endTick=n.end;
-        auto edit=edits.find(m.source);
-        if(n.added&&edit==edits.end()) {
+        while(edit!=edits.end()&&edit->first<m.source)++edit;
+        const auto* overrideNote=edit!=edits.end()&&edit->first==m.source?&edit->second:nullptr;
+        if(n.added&&!overrideNote) {
             m.mapping=Mapping::Excluded;out.notes.push_back(m);continue;
         }
-        if(edit!=edits.end()) {
-            const auto& e=edit->second;
+        if(overrideNote) {
+            const auto& e=*overrideNote;
             if(e.startTick<0||e.endTick<=e.startTick||(!e.deleted&&(e.target<0||e.target>=9)))
                 throw std::invalid_argument("音符编辑超出九键范围或时长无效。");
             m.startTick=e.startTick;m.endTick=e.endTick;
         }
         m.start=time(m.startTick);m.duration=time(m.endTick)-m.start;
-        if(edit!=edits.end()&&edit->second.deleted) {m.mapping=Mapping::Deleted;++out.deleted;}
-        else if(edit!=edits.end()&&edit->second.skipped) {m.mapping=Mapping::ConflictSkipped;++out.skipped;}
-        else if(!enabled(n.track)||(anySolo&&!solo(n.track))) {m.mapping=Mapping::Excluded; ++out.excluded;}
-        else if(edit!=edits.end()) {m.mapping=Mapping::Edited;m.target=edit->second.target;++out.edited;}
+        if(overrideNote&&overrideNote->deleted) {m.mapping=Mapping::Deleted;++out.deleted;}
+        else if(overrideNote&&overrideNote->skipped) {m.mapping=Mapping::ConflictSkipped;++out.skipped;}
+        else if(!enabled(n.track)||(anySolo&&!solo(n.track))) {
+            m.mapping=Mapping::Excluded;++out.excluded;
+            if(enabled(n.track)){
+                const int adjusted=n.pitch+out.transpose;
+                m.soloPreviewTarget=overrideNote?overrideNote->target:pitchClassTarget(adjusted);
+                if(m.soloPreviewTarget<0&&s.nearest)m.soloPreviewTarget=nearestTarget(adjusted);
+            }
+        }
+        else if(overrideNote) {m.mapping=Mapping::Edited;m.target=overrideNote->target;++out.edited;}
         else {
             int adjusted=n.pitch+out.transpose;
             int target=pitchClassTarget(adjusted);
@@ -305,23 +318,38 @@ Conversion convert(const Song& song,const Settings& s,const NoteEdits& edits) {
             else {m.mapping=Mapping::Skipped; ++out.skipped;}
         }
         out.notes.push_back(m);
-        if(m.target>=0)groups[{m.startTick,m.target}].push_back(i);
+        if(m.target>=0)strikes.push_back(i);
         // Skipped blocks remain visible and editable, including pasted blocks
         // beyond the original MIDI end; undo/deletion must still shrink them away.
-        if(m.target>=0||m.mapping==Mapping::Skipped||m.mapping==Mapping::ConflictSkipped)
+        // Keep edited tails in the timeline when temporarily muted by solo.
+        if(m.target>=0||m.soloPreviewTarget>=0||m.mapping==Mapping::Skipped||m.mapping==Mapping::ConflictSkipped)
             out.duration=std::max(out.duration,m.start+m.duration);
     }
+    auto earlier=[&](size_t a,size_t b){return out.notes[a].startTick<out.notes[b].startTick;};
+    if(!std::is_sorted(strikes.begin(),strikes.end(),earlier))std::sort(strikes.begin(),strikes.end(),earlier);
     std::array<double,9> last; last.fill(-1e100);
-    std::map<int,int> chordCounts;
-    for(const auto& [key,ids]:groups) {
-        ++chordCounts[key.first]; out.merged+=static_cast<int>(ids.size())-1;
-        double start=out.notes[ids.front()].start;
-        if(start-last[key.second]+1e-9<(s.holdMs+s.gapMs)/1000.0) {
-            ++out.conflicts; for(auto id:ids) out.notes[id].conflict=true;
-        }
-        last[key.second]=start;
+    const double minimumGap=(s.holdMs+s.gapMs)/1000.0;
+    // A tick has at most nine distinct strikes. Duplicates share their
+    // strike's conflict flag and never count as additional chord voices.
+    for(size_t i=0;i<strikes.size();){
+        const int tick=out.notes[strikes[i]].startTick;
+        unsigned seen=0,conflicts=0;
+        do {
+            auto& note=out.notes[strikes[i++]];
+            const unsigned bit=1u<<note.target;
+            if(seen&bit)++out.merged;
+            else {
+                seen|=bit;
+                if(note.start-last[note.target]+1e-9<minimumGap){
+                    conflicts|=bit;
+                    ++out.conflicts;
+                }
+                last[note.target]=note.start;
+            }
+            note.conflict=(conflicts&bit)!=0;
+        }while(i<strikes.size()&&out.notes[strikes[i]].startTick==tick);
+        if(seen&(seen-1))++out.chords;
     }
-    for(auto [tick,count]:chordCounts) if(count>1) ++out.chords;
     return out;
 }
 NoteEdits resolveSameKeyConflicts(const Conversion& result,const Settings& settings,bool remove){

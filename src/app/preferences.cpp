@@ -38,7 +38,10 @@ QString modeName(InterfaceMode mode){return mode==InterfaceMode::Dark?"dark":mod
                 {ShortcutAction::SaveProject, "saveProject", "保存当前工程", "Ctrl+S", false},
                 {ShortcutAction::ExportProject, "exportProject", "另存为工程", "Ctrl+Shift+S", false},
                 {ShortcutAction::ImportMidi, "importMidi", "导入 MIDI 文件", "Ctrl+O", false},
-                {ShortcutAction::ImportProject, "importProject", "导入工作台工程", "Ctrl+Shift+O", false}
+                {ShortcutAction::ImportProject, "importProject", "导入工作台工程", "Ctrl+Shift+O", false},
+                {ShortcutAction::ToggleLibrary, "toggleLibrary", "展开 / 收起曲目库", "Ctrl+1", false},
+                {ShortcutAction::ToggleParameters, "toggleParameters", "展开 / 收起参数栏", "Ctrl+2", false},
+                {ShortcutAction::ToggleTransport, "toggleTransport", "展开 / 收起播放栏", "Ctrl+3", false}
             }
         };
         return definitions;
@@ -121,7 +124,8 @@ QString modeName(InterfaceMode mode){return mode==InterfaceMode::Dark?"dark":mod
                  ShortcutAction::PerformancePrevious, ShortcutAction::PerformanceNext, ShortcutAction::MiniMode,
                  ShortcutAction::RangeLeftToPlayhead, ShortcutAction::RangeRightToPlayhead,
                  ShortcutAction::ExportMidi, ShortcutAction::SaveProject, ShortcutAction::ExportProject,
-                 ShortcutAction::ImportMidi, ShortcutAction::ImportProject
+                 ShortcutAction::ImportMidi, ShortcutAction::ImportProject,
+                 ShortcutAction::ToggleLibrary, ShortcutAction::ToggleParameters, ShortcutAction::ToggleTransport
              }) {
             const auto index = static_cast<size_t>(action);
             const auto path = "shortcuts/" + QString::fromUtf8(shortcutDefinitions()[index].id);

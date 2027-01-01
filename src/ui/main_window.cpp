@@ -2,11 +2,12 @@
 #include "core/midi_export.h"
 #include "core/hand_score.h"
 #include "piano_roll.h"
-#include "track_color.h"
+#include "track_picker.h"
+#include "editor_header.h"
+#include "workbench_area.h"
+#include "playback_icons.h"
 #include "wallpaper_layer.h"
 #include "wallpaper_store.h"
-#include <QPainter>
-#include <QStyle>
 #include "performance_panel.h"
 #include "mini_player.h"
 #include "settings_page.h"
@@ -47,6 +48,7 @@
 #include <QListWidget>
 #include <QMimeData>
 #include <QMessageBox>
+#include <QPainter>
 #include <QMenu>
 #include <QProgressBar>
 #include <QResizeEvent>
@@ -59,11 +61,10 @@
 #include <QShortcut>
 #include <QSlider>
 #include <QSignalBlocker>
-#include <QSplitter>
+#include <QStyledItemDelegate>
 #include <QTableWidget>
 #include <QTabWidget>
 #include <QTextEdit>
-#include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrentRun>
@@ -79,13 +80,13 @@ QLabel* label(const QString& text,const char* role,QWidget* parent=nullptr) {
 QPushButton* button(const QString& text,const char* name=nullptr) {
     auto* b=new QPushButton(text);b->setCursor(Qt::PointingHandCursor);if(name)b->setObjectName(name);return b;
 }
-QString noteName(int p) {return QString::fromStdString(pitchName(p));}
-QIcon trackColorIcon(int track){
-    QPixmap pixmap(16,16);pixmap.fill(Qt::transparent);
-    QPainter painter(&pixmap);painter.setRenderHint(QPainter::Antialiasing);
-    painter.setPen(Qt::NoPen);painter.setBrush(trackColor(track));painter.drawRoundedRect(QRectF(2,2,12,12),3,3);
-    return QIcon(pixmap);
+// Ignored key events propagate through the parent widgets. Continue to
+// respect the original focused input when a parent sees the same event.
+QWidget* keyReceiver(QWidget* widget){
+    auto* focus=QApplication::focusWidget();
+    return focus&&widget->isAncestorOf(focus)?focus:widget;
 }
+QString noteName(int p) {return QString::fromStdString(pitchName(p));}
 constexpr auto noteClipboardMime="application/x-rockautomusicplay-notes+json";
 struct ClipboardNote {int track{},pitch{},velocity{},start{},end{},target{};bool skipped{};};
 struct NoteClipboard {
@@ -129,6 +130,40 @@ std::optional<NoteClipboard> readNoteClipboard(const QByteArray& bytes) {
     }
     return result;
 }
+// The mini player shares this model. Only change how the workbench draws it.
+class LibraryDelegate final:public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    void paint(QPainter* p,const QStyleOptionViewItem& option,const QModelIndex& index) const override{
+        p->save();p->setRenderHint(QPainter::Antialiasing);
+        auto area=option.rect.adjusted(0,2,0,-2);
+        const bool selected=option.state&QStyle::State_Selected;
+        if(selected||(option.state&QStyle::State_MouseOver)){
+            p->setPen(Qt::NoPen);p->setBrush(Theme::color(selected?"#e5f3ef":"#f0f4f6"));
+            p->drawRoundedRect(area,6,6);
+        }
+        auto font=option.font;font.setPixelSize(11);p->setFont(font);
+        if(selected){
+            auto accent=Theme::color("#178e80");
+            p->setPen(Qt::NoPen);p->setBrush(accent);
+            p->drawRoundedRect(area.adjusted(0,12,3-area.width(),-12),1.5,1.5);
+            p->setPen(QPen(accent,1.8,Qt::SolidLine,Qt::RoundCap));
+            int x=area.left()+12,y=area.center().y();
+            for(int h:{2,6,3,4}){p->drawLine(x,y-h,x,y+h);x+=4;}
+        }else{
+            p->setPen(Theme::color("#627c8a"));
+            p->drawText(QRect(area.left(),area.top(),35,area.height()),Qt::AlignCenter,QString::number(index.row()+1).rightJustified(2,'0'));
+        }
+        const auto text=index.data().toString();
+        area.adjust(35,0,-8,0);
+        p->setPen(Theme::color("#516c7c"));
+        p->drawText(area.adjusted(0,22,0,0),Qt::AlignVCenter,p->fontMetrics().elidedText(text.section('\n',1),Qt::ElideRight,area.width()));
+        font.setPixelSize(13);font.setWeight(selected?QFont::DemiBold:QFont::Normal);p->setFont(font);
+        p->setPen(Theme::color("#203d4e"));
+        p->drawText(area.adjusted(0,0,0,-20),Qt::AlignVCenter,p->fontMetrics().elidedText(text.section('\n',0,0),Qt::ElideRight,area.width()));
+        p->restore();
+    }
+};
 class PageHeaderLabel final:public QLabel {
 public:
     PageHeaderLabel(){setProperty("role","brand");setTextFormat(Qt::PlainText);setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);setMinimumWidth(0);}
@@ -144,11 +179,11 @@ private:
 MainWindow::MainWindow(QWidget* parent):QMainWindow(parent) {
     Theme::initialize();
     Theme::prepareWindow(this);
-    setWindowTitle(QString::fromUtf8(appDisplayName));resize(1460,900);setMinimumSize(1120,740);setAcceptDrops(true);
+    setWindowTitle(QString::fromUtf8(appDisplayName));resize(1460,900);setMinimumSize(840,600);setAcceptDrops(true);
     buildUi();
     centralWidget()->setProperty("wallpaperTint",.28);auto* wallpaper=new WallpaperLayer(centralWidget());wallpaper->setObjectName("mainWallpaperLayer");wallpaper->lower();wallpaper->show();
     connect(wallpaper,&WallpaperLayer::playbackError,this,[this](const QString& error){status_->setText("壁纸播放失败："+error);WallpaperStore::instance().clearSelection();});
-    savedProjectFingerprint_=projectFingerprint(captureProject());
+    savedProject_.reset(sessions_,projectOptions());
     projectCheck_.setSingleShot(true);projectCheck_.setInterval(120);
     connect(&projectCheck_,&QTimer::timeout,this,&MainWindow::updateProjectIndicator);
     updateProjectIndicator();
@@ -202,15 +237,17 @@ const Conversion* MainWindow::currentResult() const {return current_>=0?sessions
 void MainWindow::buildUi() {
 
     auto* root=new QWidget;root->setObjectName("root");setCentralWidget(root);
-    auto* outer=new QVBoxLayout(root);outerLayout_=outer;outer->setContentsMargins(22,20,22,14);outer->setSpacing(14);
-    auto* header=new QFrame;header->setObjectName("header");auto* top=new QHBoxLayout(header);top->setContentsMargins(22,17,22,17);
+    auto* outer=new QVBoxLayout(root);outerLayout_=outer;outer->setContentsMargins(16,14,16,10);outer->setSpacing(10);
+    auto* header=new QFrame;header->setObjectName("header");header->setMinimumHeight(76);
+    auto* headerRow=new QHBoxLayout(header);headerRow->setContentsMargins(14,9,14,9);headerRow->setSpacing(16);
     auto* brandBox=new QVBoxLayout;brandBox->setSpacing(5);
-    auto* logo=button(QString::fromUtf8(appDisplayName),"miniPlayerButton");headerLogo_=logo;
-    Theme::setStyle(logo,"QPushButton {background:transparent;border:none;padding:0;text-align:left;font-size:22px;font-weight:700;color:#183d4d;} QPushButton:hover {color:#178e80;}");
-    logo->setToolTip("点击 Logo 进入小窗模式");logo->setAccessibleName("Logo · 进入小窗模式");brandBox->addWidget(logo,0,Qt::AlignLeft);
-    connect(logo,&QPushButton::clicked,this,&MainWindow::openMiniPlayer);
+    miniPlayerButton_=new QPushButton;
+    headerLogo_=makeWorkbenchLogo(miniPlayerButton_);
+    brandBox->addWidget(headerLogo_,0,Qt::AlignLeft);
+    connect(miniPlayerButton_,&QPushButton::clicked,this,&MainWindow::openMiniPlayer);
     headerPageTitle_=new PageHeaderLabel;headerPageTitle_->setObjectName("pageHeaderTitle");brandBox->addWidget(headerPageTitle_);headerPageTitle_->hide();
-    headerSubtitle_=label("MIDI → NINE KEYS     ·     让每个音符找到它的位置","muted");headerSubtitle_->setObjectName("pageHeaderSubtitle");brandBox->addWidget(headerSubtitle_);top->addLayout(brandBox,1);
+    headerSubtitle_=label({},"muted");headerSubtitle_->setObjectName("pageHeaderSubtitle");headerSubtitle_->hide();brandBox->addWidget(headerSubtitle_);headerRow->addLayout(brandBox,1);
+    auto* top=new QHBoxLayout;top->setSpacing(6);headerRow->addLayout(top);
     projectMenu_=button("工程","projectMenuButton");
     auto* projectMenu=new QMenu(projectMenu_);
     auto* saveProjectAction=projectMenu->addAction("保存工程");saveProjectAction->setObjectName("saveProjectAction");
@@ -220,7 +257,7 @@ void MainWindow::buildUi() {
     connect(exportProjectAction,&QAction::triggered,this,&MainWindow::exportWorkbenchProject);
     connect(saveProjectAction,&QAction::triggered,this,[this]{saveWorkbenchProject(false);});
     connect(importProjectAction,&QAction::triggered,this,&MainWindow::importWorkbenchProject);
-    import_=button("＋  导入 MIDI","importButton");import_->setMinimumWidth(154);top->addWidget(import_);outer->addWidget(header);
+    import_=button("＋  导入 MIDI","importButton");import_->setMinimumWidth(126);top->addWidget(import_);outer->addWidget(header);
     settingsNavigation_=button("设置","settingsNavigation");settingsNavigation_->setCheckable(true);top->addWidget(settingsNavigation_);
     setupHelpGuide(top);
     practiceBack_=button("返回工作台","practiceBackButton");top->addWidget(practiceBack_);practiceBack_->hide();
@@ -228,104 +265,98 @@ void MainWindow::buildUi() {
     connect(settingsNavigation_,&QPushButton::toggled,this,&MainWindow::showAppSettings);
     connect(import_,&QPushButton::clicked,this,&MainWindow::importMidiFiles);
 
-    workspace_=new QWidget;auto* work=new QHBoxLayout(workspace_);work->setContentsMargins(0,0,0,0);work->setSpacing(0);
-    auto* split=new QSplitter;workspaceSplit_=split;split->setChildrenCollapsible(false);work->addWidget(split);outer->addWidget(workspace_,1);
-    auto* left=new QFrame;left->setObjectName("panel");left->setMinimumWidth(220);left->setMaximumWidth(360);
+    auto* left=new QFrame;left->setObjectName("panel");left->setMinimumWidth(200);left->setMaximumWidth(390);
     auto* ll=new QVBoxLayout(left);ll->setContentsMargins(14,16,14,14);ll->setSpacing(12);
-    auto* libraryHeading=new QHBoxLayout;libraryHeading->addWidget(label("曲目库","section"));libraryHeading->addStretch();
+    auto* libraryHeading=new QHBoxLayout;
+    auto* libraryIcon=new QLabel;
+    auto refreshIcon=[libraryIcon]{libraryIcon->setPixmap(playlistIcon(PlaylistIcon::List).pixmap(18,18));};
+    connect(&Preferences::instance(),&Preferences::themeChanged,libraryIcon,refreshIcon);refreshIcon();
+    libraryHeading->addWidget(libraryIcon);libraryHeading->addWidget(label("曲目库","section"));libraryHeading->addStretch();
     libraryCount_=label("共 0 首","muted");libraryCount_->setObjectName("librarySongCount");libraryHeading->addWidget(libraryCount_);ll->addLayout(libraryHeading);
-    ll->addWidget(label("导入的文件只在本地处理","muted"));
-    library_=new QListWidget;library_->setObjectName("songList");library_->setMinimumHeight(120);library_->setMaximumHeight(240);ll->addWidget(library_,1);
+    auto* divider=new QFrame;divider->setFixedHeight(1);Theme::setStyle(divider,"background:#e0e9ed;border:none;");ll->addWidget(divider);
+    library_=new QListWidget;library_->setObjectName("songList");library_->setMinimumHeight(120);ll->addWidget(library_,1);
+    library_->setItemDelegate(new LibraryDelegate(library_));library_->setUniformItemSizes(true);
+    library_->setMouseTracking(true);library_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     const auto refreshCount=[count=libraryCount_,library=library_]{count->setText(QString("共 %1 首").arg(library->count()));};
     // modelReset also fires during destruction; disconnect when the label is deleted.
     connect(library_->model(),&QAbstractItemModel::rowsInserted,libraryCount_,refreshCount);
     connect(library_->model(),&QAbstractItemModel::rowsRemoved,libraryCount_,refreshCount);
     connect(library_->model(),&QAbstractItemModel::modelReset,libraryCount_,refreshCount);
     connect(library_,&QListWidget::currentRowChanged,this,&MainWindow::selectSong);
-    auto* line=new QFrame;line->setFrameShape(QFrame::HLine);Theme::setStyle(line,"color:#e7eef1;");ll->addWidget(line);
-    ll->addWidget(label("当前曲目音轨","section"));
-    ll->addWidget(label("勾选参与转换 · 独奏只保留该轨","muted"));
-    tracks_=new QTreeWidget;tracks_->setObjectName("trackTree");tracks_->setColumnCount(3);tracks_->setHeaderLabels({"音轨 / 通道","独奏","音符"});
-    tracks_->setRootIsDecorated(false);tracks_->setIndentation(0);tracks_->header()->setMinimumSectionSize(32);tracks_->header()->setStretchLastSection(false);tracks_->setColumnWidth(0,118);tracks_->setColumnWidth(1,38);
-    tracks_->header()->setSectionResizeMode(0,QHeaderView::Stretch);tracks_->header()->setSectionResizeMode(1,QHeaderView::Fixed);tracks_->header()->setSectionResizeMode(2,QHeaderView::ResizeToContents);
-    ll->addWidget(tracks_,2);
-    auto* trackButtons=new QHBoxLayout;auto* all=button("全选","allTracks");auto* none=button("全不选","noTracks");trackButtons->addWidget(all);trackButtons->addWidget(none);ll->addLayout(trackButtons);
-    connect(all,&QPushButton::clicked,this,[this]{setAllTracks(true);});connect(none,&QPushButton::clicked,this,[this]{setAllTracks(false);});
-    connect(tracks_,&QTreeWidget::itemChanged,this,[this](QTreeWidgetItem* item,int column){
-        if(updating_||current_<0||column>1)return;
-        auto& s=sessions_[current_].settings;int i=tracks_->indexOfTopLevelItem(item);
-        if(column==0)s.enabled[i]=item->checkState(0)==Qt::Checked;else s.solo[i]=item->checkState(1)==Qt::Checked;
-        recalculate();
-    });
-    split->addWidget(left);
 
     auto* center=new QFrame;editorPanel_=center;center->setObjectName("panel");center->setMinimumWidth(490);
     auto* cl=new QVBoxLayout(center);cl->setContentsMargins(18,18,18,16);cl->setSpacing(14);
-    songTitle_=label("等待第一首旋律","title");songTitle_->setObjectName("songTitle");cl->addWidget(songTitle_);
-    subtitle_=label("导入 MIDI 后，自动生成九键音符轨道","muted");
-    subtitle_->setTextFormat(Qt::RichText);
-    subtitle_->setWordWrap(true);subtitle_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
-    cl->addWidget(subtitle_);
-    auto* rollBar=new QHBoxLayout;rollBar->addWidget(label("九键轨道","section"));rollBar->addStretch();
-    filter_=new QComboBox;filter_->setObjectName("trackFilter");filter_->setMinimumWidth(140);filter_->setMaximumWidth(220);filter_->addItem("全部音轨",-1);rollBar->addWidget(filter_);
-    auto* fit=button("查看全部","fitButton");rollBar->addWidget(fit);
-    expandTrack_=button("全屏轨道","expandTrackButton");expandTrack_->setToolTip("在独立全屏窗口中播放和编辑音符");rollBar->addWidget(expandTrack_);cl->addLayout(rollBar);
-    connect(expandTrack_,&QPushButton::clicked,this,[this]{
+    editorHeader_=new EditorHeader;cl->addWidget(editorHeader_);
+    editorTools_=new EditorTools;cl->addWidget(editorTools_);
+    addNote_=editorTools_->button(EditorTools::Add);
+    deleteNote_=editorTools_->button(EditorTools::Remove);
+    deleteMode_=editorTools_->button(EditorTools::PointDelete);
+    undo_=editorTools_->button(EditorTools::Undo);
+    redo_=editorTools_->button(EditorTools::Redo);
+    exportMidi_=editorTools_->button(EditorTools::Export);
+    copyHandScore_=editorTools_->button(EditorTools::Hand);
+    copyKeyScore_=editorTools_->button(EditorTools::Keys);
+    resetRange_=editorTools_->button(EditorTools::Reset);
+    deleteRange_=editorTools_->button(EditorTools::Cut);
+    createRange_=editorTools_->button(EditorTools::Insert);
+    auto* fit=editorTools_->button(EditorTools::Fit);
+    fit->setToolTip("查看全部，缩放标尺以显示整首曲目");
+    connect(editorTools_->button(EditorTools::Expand),&QPushButton::clicked,this,[this]{
         if(trackWindow_&&trackWindow_->isVisible())trackWindow_->close();else openTrackWindow();
     });
-    auto* editBar=new QHBoxLayout;editBar->setSpacing(4);
-    addNote_=button("添加音符","addNoteButton");addNote_->setCheckable(true);addNote_->setEnabled(false);
-    addNote_->setToolTip("开启后点击九键行的空白位置添加一拍音符（力度 100）；可连续添加，Esc 退出。\n添加到显示筛选指定的音轨；显示全部时优先使用左侧选中的可播放音轨。");
-    deleteNote_=button("删除","deleteNoteButton");deleteNote_->setToolTip("删除选中音符（Delete），可撤销");deleteNote_->setEnabled(false);
-    deleteMode_=button("点选删除","deleteMode");deleteMode_->setCheckable(true);deleteMode_->setEnabled(false);deleteMode_->setToolTip("开启后直接点击音符删除；关闭后可拖动音符及两端");
-    undo_=button("撤销","undoButton");undo_->setToolTip("撤销音符编辑（Ctrl+Z）");undo_->setEnabled(false);
-    redo_=button("重做","redoButton");redo_->setToolTip("重做音符编辑（Ctrl+Y / Ctrl+Shift+Z）");redo_->setEnabled(false);
-    for(auto* b:{addNote_,deleteNote_,deleteMode_,undo_,redo_}){Theme::setStyle(b,"padding:6px 7px;");b->ensurePolished();b->setMinimumWidth(b->sizeHint().width());editBar->addWidget(b);}
-    editBar->addSpacing(8);
-    exportMidi_=button("导出 MIDI","exportMidiButton");exportMidi_->setEnabled(false);Theme::setStyle(exportMidi_,"padding:6px 7px;");
-    exportMidi_->setToolTip("左键导出完整九键谱，右键导出绿色边界间的所选区间");editBar->addWidget(exportMidi_);
+    deleteMode_->setToolTip("开启后直接点击音符删除；关闭后可拖动音符及两端");
+    exportMidi_->setToolTip("左键导出完整九键谱，右键导出绿色边界间的所选区间");
     connect(exportMidi_,&QPushButton::clicked,this,&MainWindow::exportCurrentMidi);
     exportMidi_->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(exportMidi_,&QWidget::customContextMenuRequested,this,[this](const QPoint&){exportMidiFile(true);});
-    copyHandScore_=button("复制手弹谱","copyHandScoreButton");
     copyHandScore_->setToolTip("左键复制手弹谱，右键导出 TXT：每拍一组，每 4 拍换行，空拍为 —，方括号内的按键同时按下");
-    copyKeyScore_=button("复制键谱","copyKeyScoreButton");
     copyKeyScore_->setToolTip("左键复制键谱，右键导出 TXT：# BPM: 速度，随后为大写按键:到下一次按键的拍数");
     for(const auto& [control,format]:{std::pair{copyHandScore_,TextScoreFormat::Hand},std::pair{copyKeyScore_,TextScoreFormat::Keys}}){
-        control->setEnabled(false);Theme::setStyle(control,"padding:6px 7px;");editBar->addWidget(control);
         control->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(control,&QPushButton::clicked,this,[this,format]{copyCurrentScore(format);});
         connect(control,&QWidget::customContextMenuRequested,this,[this,format](const QPoint&){exportCurrentScore(format);});
     }
-    for(auto* b:{exportMidi_,copyHandScore_,copyKeyScore_}){b->ensurePolished();b->setMinimumWidth(b->sizeHint().width());}
-    editBar->addStretch();
-    resetRange_=button("","resetTimelineRange");resetRange_->setIcon(style()->standardIcon(QStyle::SP_BrowserReload));
-    deleteRange_=button("","deleteTimeRange");createRange_=button("","createTimeRange");
-    auto rangeIcon=[](bool create){
-        QPixmap pixmap(24,24);pixmap.fill(Qt::transparent);QPainter painter(&pixmap);painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(QPen(Theme::color("#315162"),1.7,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
-        if(create){painter.drawRoundedRect(QRectF(3,4,14,16),2,2);painter.fillRect(QRect(12,10,11,13),Theme::color("#ffffff"));
-            painter.setPen(QPen(Theme::color("#20a45b"),2,Qt::SolidLine,Qt::RoundCap));painter.drawLine(17,12,17,21);painter.drawLine(13,16,21,16);}
-        else {painter.drawEllipse(QRectF(3,3,6,6));painter.drawEllipse(QRectF(3,15,6,6));painter.drawLine(8,8,20,20);painter.drawLine(8,16,20,4);}
-        return QIcon(pixmap);
-    };
-    deleteRange_->setIcon(rangeIcon(false));createRange_->setIcon(rangeIcon(true));
-    connect(&Preferences::instance(),&Preferences::themeChanged,this,[this,rangeIcon]{deleteRange_->setIcon(rangeIcon(false));createRange_->setIcon(rangeIcon(true));});
-    resetRange_->setAccessibleName("重置片段区间");deleteRange_->setAccessibleName("删除片段");createRange_->setAccessibleName("创建空片段");
     resetRange_->setToolTip("重置片段区间：覆盖整首歌");
     deleteRange_->setToolTip("删除片段：删除所选时间（所有音轨），后续音符前移，可撤销");
     createRange_->setToolTip("创建空片段：在区间起点插入等长空白，后续音符后移，可撤销");
-    for(auto* b:{resetRange_,deleteRange_,createRange_}){b->setFixedSize(28,28);b->setIconSize(QSize(20,20));Theme::setStyle(b,"padding:3px;");editBar->addWidget(b);}
-    cl->addLayout(editBar);
     connect(resetRange_,&QPushButton::clicked,this,[this]{if(current_<0)return;pausePreview();auto& s=sessions_[current_];s.rangeFirst=0;s.rangeLast=-1;refreshRange();});
     connect(deleteRange_,&QPushButton::clicked,this,&MainWindow::deleteRange);
     connect(createRange_,&QPushButton::clicked,this,&MainWindow::createRange);
     roll_=new PianoRoll;cl->addWidget(roll_,1);
+    filter_=new TrackPicker;roll_->setRulerControl(filter_);
+    connect(filter_,&TrackPicker::soloToggled,this,[this](int id,bool exclusive){
+        if(!canChangeTracks())return;
+        auto settings=sessions_[current_].settings;
+        if(!settings.enabled[id])return;
+        if(exclusive)std::fill(settings.solo.begin(),settings.solo.end(),false);
+        settings.solo[id]=exclusive||!settings.solo[id];
+        applyTrackSettings(std::move(settings));
+    });
+    connect(filter_,&TrackPicker::participationToggled,this,[this](int id){
+        if(!canChangeTracks())return;
+        auto settings=sessions_[current_].settings;
+        settings.enabled[id]=!settings.enabled[id];
+        if(!settings.enabled[id])settings.solo[id]=false;
+        applyTrackSettings(std::move(settings));
+    });
+    connect(filter_,&TrackPicker::clearSoloRequested,this,[this]{
+        if(!canChangeTracks())return;
+        auto settings=sessions_[current_].settings;
+        std::fill(settings.solo.begin(),settings.solo.end(),false);
+        applyTrackSettings(std::move(settings));
+    });
+    connect(filter_,&TrackPicker::allRequested,this,[this](bool enabled){
+        if(!canChangeTracks())return;
+        auto settings=sessions_[current_].settings;
+        std::fill(settings.enabled.begin(),settings.enabled.end(),enabled);
+        if(!enabled)std::fill(settings.solo.begin(),settings.solo.end(),false);
+        applyTrackSettings(std::move(settings));
+    });
     connect(roll_,&PianoRoll::rangeEdited,this,&MainWindow::changeRange);
     connect(roll_,&PianoRoll::rangeBoundaryToPlayheadRequested,this,&MainWindow::moveRangeBoundaryToPlayhead);
     auto* legend=new QHBoxLayout;auto* legendText=label("● 原样保留    ● 近似转换    ● 同键冲突","muted");legendText->setTextFormat(Qt::RichText);
     Theme::setRichText(legendText,"同音名无框　<span style='color:#f2c94c'>□</span> 近似　<span style='color:#355ee8'>□</span> 已编辑　<span style='color:#ed4545'>□</span> 冲突　<span style='color:#b7c1cb'>■</span> 跳过");
-    legendText->setToolTip("音符填充色对应左侧音轨色标；边框表示转换状态，冲突优先显示红框。选中音符的填充色会变亮。");legend->addWidget(legendText);legend->addStretch();
+    legendText->setToolTip("音符填充色对应标尺左上角音轨菜单中的色块；边框表示转换状态，冲突优先显示红框。选中音符的填充色会变亮。");legend->addWidget(legendText);legend->addStretch();
     practiceButton_=button("跟练练习","practiceButton");practiceButton_->setEnabled(false);practiceButton_->setToolTip("进入当前曲目的自动预览与按组跟弹练习");Theme::setStyle(practiceButton_,"padding:6px 10px;");legend->addWidget(practiceButton_);connect(practiceButton_,&QPushButton::clicked,this,&MainWindow::openPractice);
     auto* minus=button("−");auto* plus=button("＋");minus->setFixedWidth(34);plus->setFixedWidth(34);zoomText_=label("80 px/s","muted");legend->addWidget(minus);legend->addWidget(zoomText_);legend->addWidget(plus);cl->addLayout(legend);
     connect(minus,&QPushButton::clicked,this,[this]{roll_->setZoom(roll_->zoom()/1.4);});connect(plus,&QPushButton::clicked,this,[this]{roll_->setZoom(roll_->zoom()*1.4);});
@@ -358,20 +389,19 @@ void MainWindow::buildUi() {
         auto* shortcut=new QShortcut(roll_);editorShortcuts_[index]=shortcut;shortcut->setContext(Qt::WidgetWithChildrenShortcut);
         connect(shortcut,&QShortcut::activated,this,[this]{stepHistory(true);});
     }
-    split->addWidget(center);
 
-    auto* right=new QFrame;right->setObjectName("panel");right->setMinimumWidth(270);right->setMaximumWidth(340);
+    auto* right=new QFrame;right->setObjectName("panel");right->setMinimumWidth(282);right->setMaximumWidth(430);
     auto* rl=new QVBoxLayout(right);rl->setContentsMargins(6,4,6,10);tabs_=new QTabWidget;tabs_->setObjectName("workbenchTabs");rl->addWidget(tabs_);
-    auto* scroll=new QScrollArea;scroll->setWidgetResizable(true);auto* settings=new QWidget;settings->setObjectName("settingsPage");Theme::setStyle(settings,"QWidget#settingsPage {background:white;}");auto* sl=new QVBoxLayout(settings);sl->setContentsMargins(14,18,14,14);sl->setSpacing(13);
-    sl->addWidget(label("音高适配","section"));octaveMode_=new QComboBox;octaveMode_->setObjectName("octaveMode");octaveMode_->addItems({"自动移调适配（推荐）","不整体移调（仍折叠八度）"});sl->addWidget(octaveMode_);
+    auto* scroll=new QScrollArea;scroll->setWidgetResizable(true);auto* settings=new QWidget;settings->setObjectName("settingsPage");Theme::setStyle(settings,"QWidget#settingsPage {background:white;}");auto* sl=new QVBoxLayout(settings);sl->setContentsMargins(14,18,14,14);sl->setSpacing(7);
+    sl->addWidget(label("音高适配","section"));octaveMode_=new WorkbenchComboBox;octaveMode_->setObjectName("octaveMode");octaveMode_->addItems({"自动移调适配（推荐）","不整体移调（仍折叠八度）"});sl->addWidget(octaveMode_);
     octaveInfo_=label("导入后显示整体移调与八度折叠","muted");octaveInfo_->setObjectName("octaveInfo");octaveInfo_->setWordWrap(true);sl->addWidget(octaveInfo_);
-    sl->addWidget(label("适配后仍不支持的音符","section"));strategy_=new QComboBox;strategy_->setObjectName("strategyCombo");strategy_->addItems({"转换成最近音","直接跳过"});sl->addWidget(strategy_);
+    sl->addWidget(label("适配后仍不支持的音符","section"));strategy_=new WorkbenchComboBox;strategy_->setObjectName("strategyCombo");strategy_->addItems({"转换成最近音","直接跳过"});sl->addWidget(strategy_);
     auto* help=label("自动尝试 −12～+12 半音移调，优先保留同音名。逐音选择最近的同音名八度；无同音名时才取最近音或跳过，等距取低。手工修改保留。","muted");help->setWordWrap(true);sl->addWidget(help);
-    sl->addSpacing(8);sl->addWidget(label("节奏与速度","section"));tempoMode_=new QComboBox;tempoMode_->setObjectName("tempoMode");tempoMode_->addItems({"跟随 MIDI 原曲速度","使用固定 BPM"});sl->addWidget(tempoMode_);
+    sl->addSpacing(5);sl->addWidget(label("节奏与速度","section"));tempoMode_=new WorkbenchComboBox;tempoMode_->setObjectName("tempoMode");tempoMode_->addItems({"跟随 MIDI 原曲速度","使用固定 BPM"});sl->addWidget(tempoMode_);
     auto* form=new QFormLayout;form->setSpacing(10);bpm_=new RangeDoubleSpinBox("固定 BPM");bpm_->setObjectName("bpmSpin");bpm_->setRange(20,400);bpm_->setDecimals(1);bpm_->setValue(120);bpm_->setEnabled(false);
     speed_=new RangeDoubleSpinBox("播放倍率");speed_->setObjectName("speedSpin");speed_->setRange(.25,3);speed_->setSingleStep(.05);speed_->setDecimals(2);speed_->setValue(1);speed_->setSuffix(" ×");
     form->addRow("固定 BPM",bpm_);form->addRow("播放倍率",speed_);sl->addLayout(form);
-    sl->addSpacing(8);sl->addWidget(label("同键触发检查","section"));auto* timing=new QFormLayout;timing->setSpacing(10);
+    sl->addSpacing(5);sl->addWidget(label("同键触发检查","section"));auto* timing=new QFormLayout;timing->setSpacing(10);
     hold_=new RangeIntSpinBox("按下时长");hold_->setRange(1,1000);hold_->setValue(30);hold_->setSuffix(" ms");hold_->setObjectName("holdSpin");
     gap_=new RangeIntSpinBox("松开后间隔");gap_->setRange(0,1000);gap_->setValue(20);gap_->setSuffix(" ms");gap_->setObjectName("gapSpin");timing->addRow("按下时长",hold_);timing->addRow("松开后间隔",gap_);sl->addLayout(timing);
     auto invalid=[this](const QString& message){pausePreview();showWarning("参数超出有效范围",message);};
@@ -384,20 +414,26 @@ void MainWindow::buildUi() {
     dl->addWidget(label("音符详情","section"));details_=label("点击轨道上的音符，查看原始音高、转换结果与时间。","muted");details_->setObjectName("noteDetails");details_->setWordWrap(true);details_->setTextInteractionFlags(Qt::TextSelectableByMouse);details_->setAlignment(Qt::AlignTop);dl->addWidget(details_,1);tabs_->addTab(detailPage,"音符详情");
     auto* outputScroll=new QScrollArea;outputScroll->setWidgetResizable(true);
     performance_=new PerformancePanel;performance_->setLibrary(library_);outputScroll->setWidget(performance_);tabs_->addTab(outputScroll,"自动演奏");
-    ll->insertWidget(3,performance_->playlistControls());performance_->playlistControls()->show();
+    ll->addWidget(performance_->playlistControls());performance_->playlistControls()->show();
     connect(apply_,&QPushButton::clicked,this,&MainWindow::applySettings);
     connect(strategy_,qOverload<int>(&QComboBox::currentIndexChanged),this,&MainWindow::markDirty);
     connect(octaveMode_,qOverload<int>(&QComboBox::currentIndexChanged),this,&MainWindow::markDirty);
     connect(tempoMode_,qOverload<int>(&QComboBox::currentIndexChanged),this,[this](int i){bpm_->setEnabled(i==1);markDirty();});
     for(auto* spin:{bpm_,speed_})connect(spin,qOverload<double>(&QDoubleSpinBox::valueChanged),this,&MainWindow::markDirty);
     for(auto* spin:{hold_,gap_})connect(spin,qOverload<int>(&QSpinBox::valueChanged),this,&MainWindow::markDirty);
-    split->addWidget(right);split->setSizes({240,850,290});split->setStretchFactor(1,1);
+    center->setMinimumWidth(std::max(center->minimumWidth(),cl->minimumSize().width()));
+    workspace_=new WorkbenchArea(left,center,right);outer->addWidget(workspace_,1);
+    headerRow->insertWidget(1,workspace_->switches());
+    roll_->setFocus(Qt::OtherFocusReason);
 
-    auto* transport=new QFrame;transportPanel_=transport;transport->setObjectName("transport");auto* tl=new QHBoxLayout(transport);tl->setContentsMargins(16,12,16,12);
-    play_=button("手碟试听","playButton");play_->setEnabled(false);stop_=button("停止","stopButton");stop_->setEnabled(false);tl->addWidget(play_);tl->addWidget(stop_);
-    clock_=new TimeSeekEdit;clock_->setProperty("role","section");clock_->setObjectName("previewClock");tl->addSpacing(16);tl->addWidget(clock_);
+    auto* transport=new QFrame;transportPanel_=transport;transport->setObjectName("transport");auto* tl=transportRow_=new QHBoxLayout(transport);tl->setContentsMargins(14,10,14,10);
+    play_=button("手碟试听","playButton");play_->setEnabled(false);tl->addWidget(play_);
+    transportCore_=new QWidget;transportCore_->setObjectName("transportCore");
+    auto* core=new QHBoxLayout(transportCore_);core->setContentsMargins(0,0,0,0);core->setSpacing(8);
+    stop_=button("停止","stopButton");stop_->setEnabled(false);stop_->setToolTip("停止播放并回到区间起点");core->addWidget(stop_);
+    clock_=new TimeSeekEdit;clock_->setProperty("role","section");clock_->setObjectName("previewClock");core->addWidget(clock_);
     connect(clock_,&TimeSeekEdit::seekRequested,this,&MainWindow::seekPreviewTime);
-    tl->addWidget(performance_->transportControls());performance_->transportControls()->show();
+    core->addWidget(performance_->transportControls());performance_->transportControls()->show();tl->addWidget(transportCore_);
     tl->addStretch();summary_=label("等待导入","muted");
     tl->addWidget(label("音量","muted"));auto* volume=new QSlider(Qt::Horizontal);volume_=volume;volume->setObjectName("volumeSlider");volume->setRange(0,100);volume->setValue(60);volume->setFixedWidth(70);volume->setToolTip("试听音量 60%（0 为静音）");tl->addWidget(volume);
     connect(volume,&QSlider::valueChanged,this,[this,volume](int value){audio_.setVolume(value/100.f);volume->setToolTip(QString("试听音量 %1%（0 为静音）").arg(value));scheduleProjectCheck();});
@@ -405,10 +441,13 @@ void MainWindow::buildUi() {
     connect(diagnostics,&QPushButton::clicked,this,&MainWindow::showDiagnostics);
     connect(play_,&QPushButton::clicked,this,&MainWindow::togglePlayback);
     connect(stop_,&QPushButton::clicked,this,[this]{performance_->stopPerformance();pausePreview(true);});
-    statusPanel_=new QWidget;auto* statusLine=new QHBoxLayout(statusPanel_);statusLine->setContentsMargins(0,0,0,0);status_=label("就绪 · 支持 SMF 0 / 1 · 本地导入，无需驱动","muted");status_->setObjectName("statusText");status_->setWordWrap(true);statusLine->addWidget(status_,1);
+    statusPanel_=new QWidget;statusPanel_->setObjectName("workbenchStatus");
+    auto* statusLine=statusRow_=new QHBoxLayout(statusPanel_);statusLine->setContentsMargins(0,0,0,0);status_=label("就绪 · 支持 SMF 0 / 1 · 本地导入，无需驱动","muted");status_->setObjectName("statusText");status_->setWordWrap(true);statusLine->addWidget(status_,1);
     progress_=new QProgressBar;progress_->setRange(0,0);progress_->setMaximumWidth(120);progress_->setMaximumHeight(5);progress_->hide();statusLine->addWidget(progress_);
     cancelButton_=button("取消导入");cancelButton_->hide();statusLine->addWidget(cancelButton_);connect(cancelButton_,&QPushButton::clicked,this,[this]{if(cancel_){AppLog::instance().write(LogLevel::Info,"MIDI 导入","请求取消导入。");cancel_->store(true);}});
     statusLine->addWidget(summary_);outer->addWidget(statusPanel_);
+    connect(workspace_,&WorkbenchArea::transportChanged,this,&MainWindow::setTransportExpanded);
+    setTransportExpanded(workspace_->expanded(WorkbenchArea::Transport));
     appSettings_=new SettingsPage;outer->insertWidget(2,appSettings_,1);appSettings_->hide();
     connect(appSettings_,&SettingsPage::openLogsRequested,this,&MainWindow::openLogs);
     connect(performance_,&PerformancePanel::activeChanged,appSettings_,&SettingsPage::setPerformanceActive);
@@ -442,20 +481,32 @@ void MainWindow::buildUi() {
         if(trackWindow_&&trackWindow_->isVisible())trackWindow_->close();
         if(practicePage_->isVisible()||practicePage_->miniMode())leavePractice();
         if(appSettings_->isVisible())settingsNavigation_->setChecked(false);
+        workspace_->reveal(WorkbenchArea::Parameters);
         tabs_->setCurrentWidget(outputScroll);status_->setText(message);
         if(control)outputScroll->ensureWidgetVisible(control,20,30);
     });
     connect(performance_,&PerformancePanel::targetActivationRequested,this,[this]{
         if(!mini_||!mini_->isVisible())openMiniPlayer();
     });
-    connect(performance_,&PerformancePanel::activeChanged,this,[this,settings,all,none](bool active){
-        settings->setEnabled(!active);tracks_->setEnabled(!active);all->setEnabled(!active);none->setEnabled(!active);
+    connect(performance_,&PerformancePanel::activeChanged,this,[this,settings](bool active){
+        settings->setEnabled(!active);
         roll_->setEditingEnabled(!active&&!timer_.isActive());if(active){addNote_->setChecked(false);deleteMode_->setChecked(false);}
         updateEditActions();
     });
     connect(performance_,&PerformancePanel::statusChanged,status_,&QLabel::setText);
-    center->setMinimumWidth(std::max(center->minimumWidth(),cl->minimumSize().width()));
-    setMinimumWidth(std::max(1120,root->minimumSizeHint().width()));
+}
+
+void MainWindow::setTransportExpanded(bool expanded){
+    // Keep one clock, one stop action and one performance controller in both
+    // layouts. Hiding the transport never calls a seek or a playback method.
+    if(expanded){
+        if(transportCore_->parentWidget()!=transportPanel_)transportRow_->insertWidget(1,transportCore_);
+    }else statusRow_->addWidget(transportCore_);
+    performance_->setNavigationVisible(expanded);
+    summary_->setVisible(expanded);
+    Theme::setStyle(transportCore_,expanded?QString():QStringLiteral("QPushButton {padding:5px 10px;}"));
+    transportPanel_->setVisible(expanded);
+    transportCore_->show();
 }
 
 void MainWindow::showAppSettings(bool show){
@@ -463,10 +514,9 @@ void MainWindow::showAppSettings(bool show){
     if(!show){appSettings_->closeWindows();if(logWindow_)logWindow_->close();}
     if(practicePage_&&(practicePage_->isVisible()||practicePage_->miniMode()))leavePractice();
     if(show&&trackWindow_&&trackWindow_->isVisible())trackWindow_->close();
-    workspace_->setVisible(!show);appSettings_->setVisible(show);transportPanel_->setVisible(!show);statusPanel_->setVisible(!show);import_->setVisible(!show);
+    workspace_->setVisible(!show);appSettings_->setVisible(show);transportPanel_->setVisible(!show&&workspace_->expanded(WorkbenchArea::Transport));statusPanel_->setVisible(!show);import_->setVisible(!show);
     projectMenu_->setVisible(!show);settingsNavigation_->setText(show?"返回工作台":"设置");
     if(show)setPageHeader("设置中心","点击应用图标，在独立小窗中调整设置。");else setPageHeader();
-    setMinimumWidth(std::max(1120,centralWidget()->minimumSizeHint().width()));
 }
 void MainWindow::openLogs(){
     if(!logWindow_){logWindow_=new LogDialog(this);logWindow_->setAttribute(Qt::WA_DeleteOnClose);}
@@ -474,8 +524,9 @@ void MainWindow::openLogs(){
 }
 void MainWindow::setPageHeader(const QString& title,const QString& subtitle){
     const bool page=!title.isEmpty();headerLogo_->setVisible(!page);headerPageTitle_->setVisible(page);
+    workspace_->switches()->setVisible(!page);headerSubtitle_->setVisible(page);
     static_cast<PageHeaderLabel*>(headerPageTitle_)->setTitle(title);
-    headerSubtitle_->setText(page?subtitle:QString("MIDI → NINE KEYS     ·     让每个音符找到它的位置"));
+    headerSubtitle_->setText(subtitle);
 }
 void MainWindow::openPractice(){
     if(current_<0||busy_||performance_->active()||roll_->isEditing())return;
@@ -493,13 +544,12 @@ void MainWindow::openPractice(){
     workspace_->hide();appSettings_->hide();transportPanel_->hide();statusPanel_->hide();import_->hide();projectMenu_->hide();settingsNavigation_->hide();
     setPageHeader(practicePage_->pageTitle(),practicePage_->pageSubtitle());practiceBack_->show();
     practicePage_->show();practicePage_->setFocus();updateGlobalShortcuts();
-    setMinimumWidth(std::max(1120,centralWidget()->minimumSizeHint().width()));
 }
 void MainWindow::leavePractice(){
     if(!practicePage_||(!practicePage_->isVisible()&&!practicePage_->miniMode()))return;
     AppLog::instance().write(LogLevel::Info,"跟练","离开歌曲练习，返回工作台。");
     practicePage_->stop();const auto [first,last]=selectedRange();position_=std::clamp(practicePage_->position(),first,last);
-    practicePage_->hide();workspace_->show();transportPanel_->show();statusPanel_->show();import_->show();projectMenu_->show();settingsNavigation_->show();
+    practicePage_->hide();workspace_->show();transportPanel_->setVisible(workspace_->expanded(WorkbenchArea::Transport));statusPanel_->show();import_->show();projectMenu_->show();settingsNavigation_->show();
     practiceBack_->hide();setPageHeader();
     roll_->setPlayhead(position_,true);refreshClock();updateGlobalShortcuts();updateEditActions();
 }
@@ -512,13 +562,13 @@ void MainWindow::updateShortcuts(){
     deleteNote_->setToolTip("删除选中音符（"+preferences.shortcutText(ShortcutAction::DeleteNotes)+"），可撤销");
     play_->setToolTip("试听播放 / 暂停（"+preferences.shortcutText(ShortcutAction::Preview)+"），工作台非输入控件获得焦点时生效");
     roll_->setToolTip(preferences.shortcutText(ShortcutAction::RangeLeftToPlayhead)+" 左边界移至蓝色播放标\n"+preferences.shortcutText(ShortcutAction::RangeRightToPlayhead)+" 右边界移至蓝色播放标\n音轨区获得焦点时生效");
-    findChild<QPushButton*>("miniPlayerButton")->setToolTip("点击 Logo 进入小窗模式（"+preferences.shortcutText(ShortcutAction::MiniMode)+" 切换）");
-    import_->setToolTip("导入 MIDI（"+preferences.shortcutText(ShortcutAction::ImportMidi)+"）");
+    miniPlayerButton_->setToolTip("点击图标进入小窗模式（"+preferences.shortcutText(ShortcutAction::MiniMode)+" 切换）");
+    import_->setToolTip("导入 MIDI（"+preferences.shortcutText(ShortcutAction::ImportMidi)+"）\n导入的文件只在本地处理");
     exportMidi_->setToolTip("左键导出完整九键谱（"+preferences.shortcutText(ShortcutAction::ExportMidi)+"），右键导出绿色边界间的所选区间；包含音符编辑与已应用的节奏设置");
     findChild<QAction*>("saveProjectAction")->setText("保存工程\t"+preferences.shortcutText(ShortcutAction::SaveProject));
     findChild<QAction*>("exportProjectAction")->setText("另存为工程…\t"+preferences.shortcutText(ShortcutAction::ExportProject));
     findChild<QAction*>("importProjectAction")->setText("导入工程…\t"+preferences.shortcutText(ShortcutAction::ImportProject));
-    addNote_->setToolTip("开启后点击九键行空白位置添加一拍音符（力度 100）；可连续添加，"+preferences.shortcutText(ShortcutAction::CancelEdit)+" 退出。\n添加到显示筛选指定的音轨；显示全部时优先使用左侧选中的可播放音轨。");
+    addNote_->setToolTip("开启后点击九键行空白位置添加一拍音符（力度 100）；可连续添加，"+preferences.shortcutText(ShortcutAction::CancelEdit)+" 退出。\n添加到显示筛选指定的音轨；显示全部时优先使用最近选择的可播放音轨。");
     if(trackWindow_){if(auto* hint=trackWindow_->findChild<QLabel*>("trackShortcutHint"))hint->setText(preferences.shortcutText(ShortcutAction::Preview)+" 试听 / 暂停 · Esc 返回工作台 · "+preferences.shortcutText(ShortcutAction::Fullscreen)+" 切换全屏");if(auto* full=trackWindow_->findChild<QPushButton*>("trackFullscreenButton"))full->setText("切换全屏 · "+preferences.shortcutText(ShortcutAction::Fullscreen));}
     if(current_>=0)showNote(roll_->selectedSource());
 }
@@ -673,21 +723,21 @@ void MainWindow::openTrackWindow() {
         connect(restore,&QPushButton::clicked,trackWindow_,&QWidget::close);placeholderLayout->addStretch();
     }
     // Move the live editor and transport together: history, selection, shortcuts and audio keep their state.
-    workspaceSizes_=workspaceSplit_->sizes();workspaceSplit_->replaceWidget(1,editorPlaceholder_);editorPlaceholder_->show();
+    workspace_->replaceEditor(editorPlaceholder_);
     auto* layout=static_cast<QVBoxLayout*>(trackWindow_->layout());
     layout->addWidget(editorPanel_,1);layout->addWidget(transportPanel_);layout->addWidget(statusPanel_);
-    editorPanel_->show();transportPanel_->show();statusPanel_->show();
-    expandTrack_->setText("返回主界面");expandTrack_->setToolTip("关闭独立窗口并保留当前编辑和播放状态");
+    editorPanel_->show();transportPanel_->setVisible(workspace_->expanded(WorkbenchArea::Transport));statusPanel_->show();
+    editorTools_->setDetached(true);
     trackWindow_->showFullScreen();trackWindow_->raise();trackWindow_->activateWindow();roll_->setFocus();
 }
 void MainWindow::restoreTrackPanel() {
     if(!trackWindow_||editorPanel_->window()!=trackWindow_)return;
-    workspaceSplit_->replaceWidget(1,editorPanel_);
+    workspace_->replaceEditor(editorPanel_);
     // Retain the placeholder under the main window so it is also destroyed on application exit.
     editorPlaceholder_->setParent(centralWidget());editorPlaceholder_->hide();
     outerLayout_->addWidget(transportPanel_);outerLayout_->addWidget(statusPanel_);
-    editorPanel_->show();transportPanel_->show();statusPanel_->show();workspaceSplit_->setSizes(workspaceSizes_);
-    expandTrack_->setText("全屏轨道");expandTrack_->setToolTip("在独立全屏窗口中播放和编辑音符");
+    transportPanel_->setVisible(workspace_->expanded(WorkbenchArea::Transport));statusPanel_->show();
+    editorTools_->setDetached(false);
     updateEditActions();
     raise();activateWindow();roll_->setFocus();
 }
@@ -695,6 +745,8 @@ bool MainWindow::eventFilter(QObject* watched,QEvent* event) {
     if(watched==trackWindow_&&event->type()==QEvent::Close)restoreTrackPanel();
     if(event->type()==QEvent::ShortcutOverride||event->type()==QEvent::KeyPress||event->type()==QEvent::KeyRelease){
         auto* widget=qobject_cast<QWidget*>(watched);auto* key=static_cast<QKeyEvent*>(event);
+        // The popup uses Space for solo and Escape for closing, even in the detached editor.
+        if(filter_&&widget&&widget->window()->windowType()==Qt::Popup&&widget->window()->parentWidget()==filter_)return false;
         // Settings windows own their input, including Space on buttons and shortcut capture.
         if(widget&&((appSettings_&&appSettings_->isAncestorOf(widget)&&(widget->window()!=this||key->key()==Qt::Key_Space))||
                     (logWindow_&&widget->window()==logWindow_)||
@@ -708,8 +760,14 @@ bool MainWindow::eventFilter(QObject* watched,QEvent* event) {
         auto* widget=qobject_cast<QWidget*>(watched);auto* key=static_cast<QKeyEvent*>(event);
         if(widget&&(widget->window()==this||(trackWindow_&&widget->window()==trackWindow_))){
             // Shortcut editors must receive the combination instead of opening a file dialog.
-            bool capturing=false;
-            for(auto* input=widget;input;input=input->parentWidget())if(qobject_cast<QKeySequenceEdit*>(input)){capturing=true;break;}
+            bool capturing=false,typing=false;
+            for(auto* input=keyReceiver(widget);input;input=input->parentWidget()){
+                if(qobject_cast<QKeySequenceEdit*>(input)){capturing=true;break;}
+                if(qobject_cast<QLineEdit*>(input)||qobject_cast<QAbstractSpinBox*>(input)
+                   ||qobject_cast<QTextEdit*>(input)||qobject_cast<QPlainTextEdit*>(input))typing=true;
+            }
+            if(!capturing&&!typing&&!busy_&&!roll_->isEditing()&&guideTopicId_.isEmpty()
+               &&workspace_->isVisible()&&workspace_->handleShortcut(key,widget->window()==trackWindow_))return true;
             if(!capturing)for(const auto action:{ShortcutAction::ExportMidi,ShortcutAction::SaveProject,ShortcutAction::ExportProject,ShortcutAction::ImportMidi,ShortcutAction::ImportProject}){
                 if(!matchesShortcut(action,key))continue;
                 key->accept();
@@ -739,6 +797,9 @@ bool MainWindow::eventFilter(QObject* watched,QEvent* event) {
             const bool track=trackWindow_&&trackWindow_->isVisible()&&window==trackWindow_;
             const bool practice=window==this&&practicePage_&&practicePage_->isVisible();
             const bool settings=window==this&&appSettings_->isVisible();
+            if(window==this&&!practice&&!settings&&event->type()==QEvent::KeyPress&&workspace_->dismissDrawer()){
+                key->accept();return true;
+            }
             if(track||practice||settings){
                 // Reserve Escape before editable controls or custom shortcuts
                 // consume it. Returning must not submit an unfinished time.
@@ -762,8 +823,11 @@ bool MainWindow::eventFilter(QObject* watched,QEvent* event) {
         if(widget&&ownedWindow){
             const bool preview=matchesShortcut(ShortcutAction::Preview,key);
             if(key->key()==Qt::Key_Space||(preview&&playbackWindow)){
+                // Space on a guided output selector operates the field or its
+                // refresh button. It must not start preview behind the popup.
+                if(performance_->isAncestorOf(keyReceiver(widget)))return false;
                 // Text entry and shortcut capture keep their normal key handling.
-                for(auto* input=widget;input;input=input->parentWidget())if(qobject_cast<QLineEdit*>(input)||qobject_cast<QAbstractSpinBox*>(input)||qobject_cast<QKeySequenceEdit*>(input)||qobject_cast<QTextEdit*>(input)||qobject_cast<QPlainTextEdit*>(input))return false;
+                for(auto* input=keyReceiver(widget);input;input=input->parentWidget())if(qobject_cast<QLineEdit*>(input)||qobject_cast<QAbstractSpinBox*>(input)||qobject_cast<QKeySequenceEdit*>(input)||qobject_cast<QTextEdit*>(input)||qobject_cast<QPlainTextEdit*>(input))return false;
                 // Reserve press and release so a focused button never sees Space.
                 key->accept();
                 const bool auditionSurface=(window==this&&!appSettings_->isVisible())||window==trackWindow_||(window==mini_&&!miniPerformance_);
@@ -803,6 +867,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
         }
     }
     closing_=true;for(auto* shortcut:globalShortcuts_)shortcut->disable();
+    workspace_->savePanelState();
     AppLog::instance().write(LogLevel::Info,"应用","确认退出，正在停止播放并释放资源。");
     if(practicePage_)practicePage_->stop();
     performance_->stopPerformance();
@@ -889,15 +954,16 @@ void MainWindow::promptImportConflicts(int firstImported){
         for(auto& s:sessions_){
             if(std::find(affected.begin(),affected.end(),s.song)==affected.end())continue;
             const auto edits=resolveSameKeyConflicts(*s.result,s.settings,deleting);
-            std::vector<EditChange> changes;
+            QList<EditChange> changes;
+            changes.reserve(edits.size());
             for(const auto& [source,edit]:edits){
                 std::optional<NoteEdit> before;
                 if(auto it=s.edits.find(source);it!=s.edits.end())before=it->second;
                 changes.push_back({source,before,edit});s.edits[source]=edit;
             }
             if(changes.empty())continue;
-            changed+=static_cast<int>(changes.size());s.history.resize(s.historyCursor);s.history.push_back(std::move(changes));
-            if(s.history.size()>256)s.history.erase(s.history.begin());s.historyCursor=s.history.size();
+            changed+=static_cast<int>(changes.size());
+            s.record(std::move(changes));
             s.result=std::make_shared<Conversion>(convert(*s.song,s.settings,s.edits));
         }
         if(current_>=0)refreshResult(false);
@@ -914,15 +980,8 @@ void MainWindow::selectSong(int index) {
     pausePreview(true);current_=index;updating_=true;deleteMode_->setChecked(false);addNote_->setChecked(false);
     const auto& s=sessions_[index];const auto& settings=s.settings;
     AppLog::instance().write(LogLevel::Info,"曲目库",QString("选择曲目 %1 / %2：%3").arg(index+1).arg(sessions_.size()).arg(QFileInfo(s.path).fileName()));
-    songTitle_->setText(QFileInfo(s.path).completeBaseName());
-    tracks_->clear();filter_->clear();filter_->addItem("全部音轨",-1);
-    for(size_t i=0;i<s.song->tracks.size();++i) {
-        const auto& tr=s.song->tracks[i];QString name=QString::fromUtf8(tr.name)+QString(" · CH %1").arg(tr.channel+1);
-        auto* row=new QTreeWidgetItem(tracks_,{QString::fromUtf8(tr.name)+QString("\n轨 %1 · CH %2").arg(tr.source+1).arg(tr.channel+1),"",QString::number(tr.count)});
-        row->setFlags(row->flags()|Qt::ItemIsUserCheckable);row->setCheckState(0,settings.enabled[i]?Qt::Checked:Qt::Unchecked);row->setCheckState(1,settings.solo[i]?Qt::Checked:Qt::Unchecked);
-        row->setToolTip(0,QString("原始轨道 %1 · 通道 %2\n%3").arg(tr.source+1).arg(tr.channel+1).arg(tr.channel==9?"可能为打击乐，默认排除；可手动勾选。":"勾选参与转换，取消勾选即静音。"));
-        filter_->addItem(name,static_cast<int>(i));
-    }
+    editorHeader_->setSongTitle(QFileInfo(s.path).completeBaseName());
+    filter_->setTracks(s.song->tracks);
     octaveMode_->setCurrentIndex(settings.autoTranspose?0:1);
     strategy_->setCurrentIndex(settings.nearest?0:1);tempoMode_->setCurrentIndex(settings.fixedTempo?1:0);bpm_->setValue(settings.bpm);speed_->setValue(settings.speed);hold_->setValue(settings.holdMs);gap_->setValue(settings.gapMs);
     updating_=false;settingsPending_=false;dirty_->setText("设置已应用");apply_->setEnabled(true);tabs_->setEnabled(true);
@@ -961,9 +1020,9 @@ void MainWindow::clearSong(){
     clock_->cancelEditing();
     current_=-1;updating_=true;settingsPending_=false;position_=0;
     {const QSignalBlocker blocker(performance_);performance_->setSong({}, {}, {}, {});}
-    tracks_->clear();filter_->clear();filter_->addItem("全部音轨",-1);
+    filter_->setTracks({});
     deleteMode_->setChecked(false);addNote_->setChecked(false);roll_->setMusic({},{});roll_->setTrackFilter(-1);roll_->setPlayhead(0);
-    songTitle_->setText("尚未选择歌曲");Theme::setRichText(subtitle_,"请导入 MIDI 文件");summary_->clear();details_->clear();
+    editorHeader_->clear();summary_->clear();details_->clear();
     octaveInfo_->setText("导入后显示整体移调与八度折叠");dirty_->setText("设置已应用");
     play_->setEnabled(false);stop_->setEnabled(false);apply_->setEnabled(false);tabs_->setEnabled(true);
     status_->setText("曲目库为空，请导入 MIDI。");updating_=false;refreshRange();updateEditActions();refreshClock();
@@ -992,9 +1051,41 @@ void MainWindow::applySettings() {
     settingsPending_=false;dirty_->setText("设置已应用");recalculate();
     AppLog::instance().write(LogLevel::Info,"转换",QString("已应用 %1：%2 · BPM %3 · 倍率 %4 · 按下 %5 ms · 间隔 %6 ms · 冲突 %7 处").arg(QFileInfo(sessions_[current_].path).fileName(),s.fixedTempo?"固定速度":"跟随原曲").arg(s.bpm).arg(s.speed).arg(s.holdMs).arg(s.gapMs).arg(sessions_[current_].result->conflicts));
 }
-void MainWindow::recalculate(bool fit) {
-    if(current_<0)return;pausePreview(true);auto& s=sessions_[current_];
-    s.result=std::make_shared<Conversion>(convert(*s.song,s.settings,s.edits));refreshResult(fit);
+void MainWindow::recalculate() {
+    if(current_<0)return;
+    pausePreview(true);
+    auto& s=sessions_[current_];
+    s.result=std::make_shared<Conversion>(convert(*s.song,s.settings,s.edits));refreshResult();
+}
+void MainWindow::applyTrackSettings(Settings settings) {
+    auto& s=sessions_[current_];
+    if(settings==s.settings)return;
+    auto result=std::make_shared<Conversion>(convert(*s.song,settings,s.edits));
+    if(timer_.isActive()){
+        // Only commit the track changes once the new audio is ready. A range
+        // conflict must neither stop the current preview nor change the menu.
+        const auto [first,last]=selectedRange(result.get());
+        const auto segment=playbackRange(*result,first,last,settings);
+        QString error;
+        if(!audio_.updatePreview(*s.song,segment,error)){
+            status_->setText("音轨未切换 · "+error+" · 保留原试听设置");
+            return;
+        }
+        position_=std::min(last,audio_.position());
+    }
+    s.settings=std::move(settings);s.result=std::move(result);
+    refreshResult();
+    if(timer_.isActive()){
+        roll_->setPlayhead(position_,true);
+        int enabled=0,solos=0;
+        for(size_t i=0;i<s.settings.enabled.size();++i)if(s.settings.enabled[i]){
+            ++enabled;if(s.settings.solo[i])++solos;
+        }
+        QString mode="全部音轨已静音";
+        if(solos)mode=QString("%1 条音轨独奏").arg(solos);
+        else if(enabled)mode=QString("%1 条音轨参与试听").arg(enabled);
+        status_->setText("手碟试听中 · "+mode+" · Shift + 点击色块只听该轨");
+    }
 }
 void MainWindow::refreshResult(bool fit) {
     const auto& s=sessions_[current_];const auto& r=*s.result;
@@ -1007,26 +1098,14 @@ void MainWindow::refreshResult(bool fit) {
         if(!n.added){if(!n.derived)++originalCount;continue;}
         if(auto it=s.edits.find(static_cast<int>(i));it!=s.edits.end()&&!it->second.deleted){++added[n.track];++addedCount;}
     }
-    Theme::setRichText(subtitle_,QString("SMF %1 / %2 PPQ · %3 个音轨 · <span style='color:#516c7c'>%4 个原始音符</span>"
-        " · <span style='color:#526fa8'>新增 %5</span>"
-        " · <span style='color:#178e80'>同音名 %6</span>"
-        " · <span style='color:#a77722'>近似转换 %7</span>"
-        " · <span style='color:#748593'>已跳过 %8</span>"
-        " · <span style='color:#bd4f5b'>同键冲突 %9</span>")
-        .arg(s.song->format).arg(s.song->ppq).arg(s.song->tracks.size()).arg(originalCount).arg(addedCount)
-        .arg(r.exact).arg(r.approximate).arg(r.skipped).arg(r.conflicts));
-    const QSignalBlocker trackSignals(tracks_);
-    for(int i=0;i<tracks_->topLevelItemCount();++i) {
-        const auto icon=trackColorIcon(i);tracks_->topLevelItem(i)->setIcon(0,icon);
-        if(const int index=filter_->findData(i);index>=0)filter_->setItemIcon(index,icon);
-        tracks_->topLevelItem(i)->setText(2,added[i]?QString("%1 + %2").arg(s.song->tracks[i].count).arg(added[i]):QString::number(s.song->tracks[i].count));
-        tracks_->topLevelItem(i)->setToolTip(2,"原始音符数 + 当前手工新增音符数");
-    }
+    editorHeader_->setSummary(*s.song,r,originalCount,addedCount);
+    // Adding or pasting into an empty MIDI creates the first track.
+    if(filter_->count()!=int(s.song->tracks.size())+1)filter_->setTracks(s.song->tracks);
+    filter_->sync(s.settings,added);
     octaveInfo_->setText(QString("已应用：%1，整体 %2 半音\n同音名映射 %3（其中八度折叠 %4），近似替代 %5。")
         .arg(s.settings.autoTranspose?"自动移调":"不整体移调").arg(r.transpose).arg(r.exact).arg(r.octaveFolded).arg(r.approximate));
-    auto selected=roll_->selectedSources();roll_->setMusic(s.song,s.result);roll_->selectSources(selected);if(fit)roll_->fitAll();
+    roll_->setMusic(s.song,s.result);if(fit)roll_->fitAll();
     summary_->setText(QString("映射 %1 · 手改 %2 · 删除 %3 · 和弦 %4 · 排除 %5").arg(r.exact+r.approximate+r.edited).arg(r.edited).arg(r.deleted).arg(r.chords).arg(r.excluded));
-    play_->setEnabled(r.exact+r.approximate+r.edited>0);stop_->setEnabled(r.exact+r.approximate+r.edited>0);
     play_->setToolTip(r.conflicts>0?QString("存在 %1 处同键冲突，需消除后才能试听").arg(r.conflicts):"试听播放 / 暂停（"+Preferences::instance().shortcutText(ShortcutAction::Preview)+"）");
     details_->setText("点击轨道上的音符，查看原始音高、转换结果与时间。");
     if(s.song->notes.empty())status_->setText("文件中没有有效音符，仅包含空轨道或元事件。");
@@ -1034,12 +1113,8 @@ void MainWindow::refreshResult(bool fit) {
     if(roll_->selectedSource()>=0)showNote(roll_->selectedSource());
     refreshRange();updateEditActions();refreshClock();
 }
-void MainWindow::setAllTracks(bool enabled) {
-    if(performance_->active())return;
-    if(current_<0)return;updating_=true;auto& s=sessions_[current_].settings;
-    std::fill(s.enabled.begin(),s.enabled.end(),enabled);std::fill(s.solo.begin(),s.solo.end(),false);
-    for(int i=0;i<tracks_->topLevelItemCount();++i){tracks_->topLevelItem(i)->setCheckState(0,enabled?Qt::Checked:Qt::Unchecked);tracks_->topLevelItem(i)->setCheckState(1,Qt::Unchecked);}
-    updating_=false;recalculate();
+bool MainWindow::canChangeTracks() const {
+    return !updating_&&current_>=0&&!busy_&&!roll_->isEditing()&&(!performance_||!performance_->active());
 }
 void MainWindow::togglePlayback() {
     if(busy_)return;
@@ -1207,22 +1282,28 @@ void MainWindow::exportCurrentScore(TextScoreFormat format){
     status_->setText("已导出"+name+" TXT："+QFileInfo(path).fileName());status_->setToolTip(path);
     AppLog::instance().write(LogLevel::Info,"文字谱","导出成功："+path);
 }
-ProjectState MainWindow::captureProject(bool copySongs) const{
-    ProjectState p;p.sessions=sessions_;p.current=current_;p.position=position_;p.zoom=roll_->zoom();
-    if(practicePage_&&(practicePage_->isVisible()||practicePage_->miniMode()))p.position=practicePage_->position();
-    if(copySongs)for(auto& s:p.sessions)s.song=std::make_shared<Song>(*s.song);
-    p.volume=volume_->value();p.trackFilter=current_<0?-1:filter_->currentData().toInt();p.tab=tabs_->currentIndex();
-    p.horizontalScroll=roll_->horizontalScrollBar()->value();p.verticalScroll=roll_->verticalScrollBar()->value();
-    p.playMode=performance_->playMode();p.splitterSizes=trackWindow_&&trackWindow_->isVisible()?workspaceSizes_:workspaceSplit_->sizes();
+ProjectOptions MainWindow::projectOptions() const{
+    ProjectOptions p;
+    p.current=current_;p.volume=volume_->value();p.playMode=performance_->playMode();
     p.countdown=performance_->countdown();p.activateTarget=performance_->activatesTarget();
-    p.selectedSources.assign(roll_->selectedSources().begin(),roll_->selectedSources().end());
     if(settingsPending_&&current_>=0){
         auto draft=sessions_[current_].settings;draft.autoTranspose=octaveMode_->currentIndex()==0;draft.nearest=strategy_->currentIndex()==0;
         draft.fixedTempo=tempoMode_->currentIndex()==1;draft.bpm=bpm_->value();draft.speed=speed_->value();draft.holdMs=hold_->value();draft.gapMs=gap_->value();p.pendingSettings=std::move(draft);
     }
     return p;
 }
-void MainWindow::restoreProject(ProjectState state){
+ProjectState MainWindow::captureProject() const{
+    ProjectState p{projectOptions()};
+    p.sessions=sessions_;p.position=position_;p.zoom=roll_->zoom();
+    if(practicePage_&&(practicePage_->isVisible()||practicePage_->miniMode()))p.position=practicePage_->position();
+    for(auto& s:p.sessions)s.song=std::make_shared<Song>(*s.song);
+    p.trackFilter=current_<0?-1:filter_->currentData().toInt();p.tab=tabs_->currentIndex();
+    p.horizontalScroll=roll_->horizontalScrollBar()->value();p.verticalScroll=roll_->verticalScrollBar()->value();
+    p.splitterSizes=workspace_->panelSizes();
+    p.selectedSources.assign(roll_->selectedSources().begin(),roll_->selectedSources().end());
+    return p;
+}
+void MainWindow::restoreProject(ProjectState state,bool restoringRecent){
     clock_->cancelEditing();
     if(practicePage_->isVisible()||practicePage_->miniMode())leavePractice();
     if(trackWindow_&&trackWindow_->isVisible())trackWindow_->close();
@@ -1252,7 +1333,7 @@ void MainWindow::restoreProject(ProjectState state){
     tabs_->setCurrentIndex(state.tab);volume_->setValue(state.volume);
     while(performance_->playMode()!=state.playMode)performance_->cyclePlayMode();
     performance_->setStartOptions(state.countdown,state.activateTarget);
-    if(!state.splitterSizes.isEmpty())workspaceSplit_->setSizes(state.splitterSizes);
+    workspace_->restorePanelSizes(state.splitterSizes,restoringRecent);
     roll_->setZoom(state.zoom);roll_->horizontalScrollBar()->setValue(state.horizontalScroll);roll_->verticalScrollBar()->setValue(state.verticalScroll);
     refreshClock();updateEditActions();if(current_>=0)showNote(roll_->selectedSource());syncMiniPlayer();
 }
@@ -1260,7 +1341,7 @@ void MainWindow::exportWorkbenchProject(){
     saveWorkbenchProject(true);
 }
 bool MainWindow::hasUnsavedProjectChanges() const{
-    return projectNeedsSave_||savedProjectFingerprint_!=projectFingerprint(captureProject(false));
+    return projectNeedsSave_||!savedProject_.matches(sessions_,projectOptions());
 }
 void MainWindow::scheduleProjectCheck(){
     if(!closing_&&!busy_&&!updating_&&!projectCheck_.isActive())projectCheck_.start();
@@ -1283,7 +1364,7 @@ void MainWindow::restoreRecentProject(){
         status_->setText("最近工程文件不存在，已打开空工作台。可从“工程”菜单重新导入。");return;
     }
     AppLog::instance().write(LogLevel::Info,"工程","自动恢复最近工程："+path);
-    importProjectFile(path);
+    importProjectFile(path,true);
 }
 bool MainWindow::writeWorkbenchProject(const QString& path,ProjectState state,ProjectStorage storage){
     AppLog::instance().write(LogLevel::Info,"工程",QString("开始保存工程：%1 · %2 首曲目 · %3").arg(path).arg(state.sessions.size()).arg(storage==ProjectStorage::Embedded?"内嵌 MIDI":"引用本地 MIDI"));
@@ -1295,8 +1376,8 @@ bool MainWindow::writeWorkbenchProject(const QString& path,ProjectState state,Pr
             row->setText(QFileInfo(sessions_[i].path).completeBaseName()+"\n"+QString("%1 音符 · %2 个音轨").arg(sessions_[i].song->notes.size()).arg(sessions_[i].song->tracks.size()));row->setToolTip(sessions_[i].path);
         }
     }
-    if(current_>=0)songTitle_->setText(QFileInfo(sessions_[current_].path).completeBaseName());
-    projectPath_=path;projectStorage_=storage;projectNeedsSave_=false;savedProjectFingerprint_=projectFingerprint(captureProject());
+    if(current_>=0)editorHeader_->setSongTitle(QFileInfo(sessions_[current_].path).completeBaseName());
+    projectPath_=path;projectStorage_=storage;projectNeedsSave_=false;savedProject_.reset(sessions_,projectOptions());
     projectCheck_.stop();updateProjectIndicator();
     rememberExportDirectory(ExportKind::Project,path);
     AppLog::instance().write(LogLevel::Info,"工程","工程保存成功："+path);
@@ -1333,7 +1414,7 @@ void MainWindow::importWorkbenchProject(){
     dialog.setObjectName("importProjectDialog");dialog.setAcceptMode(QFileDialog::AcceptOpen);dialog.setFileMode(QFileDialog::ExistingFile);
     if(dialog.exec()==QDialog::Accepted&&!dialog.selectedFiles().isEmpty())importProjectFile(dialog.selectedFiles().front());
 }
-bool MainWindow::importProjectFile(const QString& path){
+bool MainWindow::importProjectFile(const QString& path,bool restoringRecent){
     if(busy_||performance_->active()||roll_->isEditing())return false;
     AppLog::instance().write(LogLevel::Info,"工程","开始导入工程："+path);
     ProjectState state;ProjectLoadInfo info;QString error;bool locateCancelled=false;std::map<QString,QString> located;
@@ -1366,8 +1447,9 @@ bool MainWindow::importProjectFile(const QString& path){
         prompt.setObjectName("replaceProjectPrompt");prompt.setTextFormat(Qt::PlainText);prompt.button(QMessageBox::Yes)->setText("覆盖并导入");prompt.button(QMessageBox::Cancel)->setText("取消");prompt.setDefaultButton(QMessageBox::Cancel);prompt.setEscapeButton(QMessageBox::Cancel);
         if(prompt.exec()!=QMessageBox::Yes){AppLog::instance().write(LogLevel::Info,"工程","取消覆盖工作台，工程未导入。");status_->setText("已取消工程导入，当前工作台保留。");return false;}
     }
-    restoreProject(std::move(state));QSettings().setValue("project/lastPath",path);
-    projectPath_=path;projectStorage_=info.storage;projectNeedsSave_=info.relocated||!info.skippedOriginalIndexes.empty();savedProjectFingerprint_=projectFingerprint(captureProject());
+    restoreProject(std::move(state),restoringRecent);QSettings().setValue("project/lastPath",path);
+    projectPath_=path;projectStorage_=info.storage;projectNeedsSave_=info.relocated||!info.skippedOriginalIndexes.empty();
+    savedProject_.reset(sessions_,projectOptions());
     projectCheck_.stop();updateProjectIndicator();
     AppLog::instance().write(LogLevel::Info,"工程",QString("工程导入成功：%1 · 共 %2 首 · 跳过 %3 首").arg(path).arg(sessions_.size()).arg(info.skippedOriginalIndexes.size()));
     status_->setText(QString("已导入工程：%1 · 共 %2 首 · 跳过 %3 首 · 播放处于暂停状态").arg(QFileInfo(path).fileName()).arg(sessions_.size()).arg(info.skippedOriginalIndexes.size()));status_->setToolTip(path);return true;
@@ -1404,18 +1486,14 @@ void MainWindow::addNote(double start,int target) {
     if(startTick>std::numeric_limits<int>::max()-length){status_->setText("该位置超出可编辑的时间范围。");return;}
     // An empty imported MIDI has no channel tracks. Create a session-only lane.
     if(s.song->tracks.empty()) {
-        const QSignalBlocker trackSignals(tracks_),filterSignals(filter_);
         s.song->tracks.push_back({"手工音轨",0,0,0});s.settings.enabled.push_back(true);s.settings.solo.push_back(false);
-        auto* row=new QTreeWidgetItem(tracks_,{"手工音轨\n轨 1 · CH 1","","0"});
-        row->setFlags(row->flags()|Qt::ItemIsUserCheckable);row->setCheckState(0,Qt::Checked);row->setCheckState(1,Qt::Unchecked);
-        filter_->addItem("手工音轨 · CH 1",0);
     }
     bool anySolo=false;
     for(size_t i=0;i<s.settings.enabled.size();++i)if(s.settings.enabled[i]&&s.settings.solo[i])anySolo=true;
     auto playable=[&](int track){return track>=0&&track<static_cast<int>(s.song->tracks.size())&&s.settings.enabled[track]&&(!anySolo||s.settings.solo[track]);};
     int track=filter_->currentData().toInt();
     if(track<0) {
-        track=tracks_->indexOfTopLevelItem(tracks_->currentItem());
+        track=filter_->preferredTrack();
         if(!playable(track)) {
             track=-1;for(size_t i=0;i<s.song->tracks.size();++i)if(playable(static_cast<int>(i))){track=static_cast<int>(i);break;}
         }
@@ -1436,7 +1514,7 @@ void MainWindow::editNotes(const std::vector<MappedNote>& notes) {
         if(!std::isfinite(n.start)||!std::isfinite(n.duration)||n.start<0||n.duration<=0||n.target<0||n.target>=9)return;
         int startTick=std::min(tickAtSeconds(*s.song,s.settings,n.start),std::numeric_limits<int>::max()-1);
         int endTick=std::max(startTick+1,tickAtSeconds(*s.song,s.settings,n.start+n.duration));
-        edits[n.source]={startTick,endTick,n.target,false};
+        edits.insert_or_assign(edits.end(),n.source,NoteEdit{startTick,endTick,n.target,false});
     }
     commitEdits(edits);
 }
@@ -1448,7 +1526,7 @@ void MainWindow::deleteNotes() {
     for(int source:roll_->selectedSources()) {
         const auto& note=result.notes[source];
         if(note.mapping!=Mapping::Deleted&&note.mapping!=Mapping::Excluded)
-            edits[source]={note.startTick,note.endTick,note.target,true};
+            edits.emplace_hint(edits.end(),source,NoteEdit{note.startTick,note.endTick,note.target,true});
     }
     commitEdits(edits);
 }
@@ -1501,7 +1579,7 @@ void MainWindow::pasteNotes() {
     for(size_t i=0;i<session.song->tracks.size();++i)if(session.settings.enabled[i]&&session.settings.solo[i])anySolo=true;
     auto playable=[&](int track){return track>=0&&track<static_cast<int>(session.song->tracks.size())&&session.settings.enabled[track]&&(!anySolo||session.settings.solo[track]);};
     int fallback=filter_->currentData().toInt();
-    if(!playable(fallback))fallback=tracks_->indexOfTopLevelItem(tracks_->currentItem());
+    if(!playable(fallback))fallback=filter_->preferredTrack();
     if(!playable(fallback)){fallback=-1;for(size_t i=0;i<session.song->tracks.size();++i)if(playable(static_cast<int>(i))){fallback=static_cast<int>(i);break;}}
     const bool emptyTracks=session.song->tracks.empty(),sameSong=clipboard->origin==clipboardOrigin(session.song.get());
     if(fallback<0&&!emptyTracks){status_->setText("请先启用目标音轨，并确认它在当前独奏范围内，再粘贴音符。");return;}
@@ -1527,23 +1605,22 @@ void MainWindow::pasteNotes() {
         if(start>=std::numeric_limits<int>::max()||end>std::numeric_limits<int>::max()){status_->setText("粘贴位置超出可编辑的时间范围，请将游标向前移动。");return;}
         const int source=static_cast<int>(session.song->notes.size()+additions.size());
         additions.push_back({targetTracks.at(copied.track),copied.pitch,copied.velocity,static_cast<int>(start),static_cast<int>(end),true});
-        edits[source]={static_cast<int>(start),static_cast<int>(end),copied.target,false,copied.skipped};selected.insert(source);
+        edits.emplace_hint(edits.end(),source,NoteEdit{static_cast<int>(start),static_cast<int>(end),copied.target,false,copied.skipped});
+        selected.insert(selected.end(),source);
     }
     // Keep new source IDs stable so the whole paste uses the existing undo and project format.
     if(emptyTracks){
-        const QSignalBlocker trackSignals(tracks_),filterSignals(filter_);
         session.song->tracks.push_back({"手工音轨",0,0,0});session.settings.enabled.push_back(true);session.settings.solo.push_back(false);
-        auto* row=new QTreeWidgetItem(tracks_,{"手工音轨\n轨 1 · CH 1","","0"});
-        row->setFlags(row->flags()|Qt::ItemIsUserCheckable);row->setCheckState(0,Qt::Checked);row->setCheckState(1,Qt::Unchecked);filter_->addItem("手工音轨 · CH 1",0);
     }
     const double playhead=position_;session.song->notes.insert(session.song->notes.end(),additions.begin(),additions.end());commitEdits(edits);
     position_=playhead;roll_->setPlayhead(playhead);refreshClock();
-    roll_->selectSources(selected,true);showNote(roll_->selectedSource());
+    roll_->selectSources(std::move(selected),true);showNote(roll_->selectedSource());
     status_->setText(QString("已在蓝色游标处粘贴 %1 个音符 · 保留音高、拍长与相对位置 · 可撤销").arg(additions.size()));
 }
 void MainWindow::commitEdits(const NoteEdits& edits) {
     if(current_<0)return;auto& s=sessions_[current_];
-    std::vector<EditChange> changes;
+    QList<EditChange> changes;
+    changes.reserve(edits.size());
     for(const auto& [source,edit]:edits) {
         if(source<0||source>=static_cast<int>(s.song->notes.size()))return;
         std::optional<NoteEdit> before;
@@ -1558,9 +1635,8 @@ void MainWindow::commitEdits(const NoteEdits& edits) {
     }
     if(changes.empty())return;
     AppLog::instance().write(LogLevel::Debug,"音符编辑",QString("提交 %1 个音符的修改。").arg(changes.size()));
-    s.history.resize(s.historyCursor);s.history.push_back(changes);
-    if(s.history.size()>256)s.history.erase(s.history.begin());
-    s.historyCursor=s.history.size();for(const auto& change:changes)s.edits[change.source]=*change.after;
+    for(const auto& change:changes)s.edits.insert_or_assign(s.edits.end(),change.source,*change.after);
+    s.record(std::move(changes));
     recalculate();
     showNote(roll_->selectedSource());
 }
@@ -1585,14 +1661,19 @@ void MainWindow::stepHistory(bool redo) {
     std::set<int> selected;
     for(const auto& change:changes) {
         const auto& edit=redo?change.after:change.before;
-        if(edit)s.edits[change.source]=*edit;else s.edits.erase(change.source);
-        selected.insert(change.source);
+        if(edit)s.edits.insert_or_assign(s.edits.end(),change.source,*edit);else s.edits.erase(change.source);
+        selected.insert(selected.end(),change.source);
     }
-    recalculate();roll_->selectSources(selected,true);showNote(roll_->selectedSource());
+    recalculate();roll_->selectSources(std::move(selected),true);showNote(roll_->selectedSource());
 }
 void MainWindow::updateEditActions() {
     scheduleProjectCheck();
     bool hasSong=current_>=0, editable=hasSong&&!timer_.isActive()&&(!performance_||!performance_->active());
+    const auto* r=currentResult();
+    // Muting the last track during preview must leave Pause and Stop usable.
+    const bool canPreview=timer_.isActive()||(r&&r->exact+r->approximate+r->edited>0);
+    play_->setEnabled(canPreview);stop_->setEnabled(canPreview);
+    filter_->setChangesEnabled(canChangeTracks());
     projectMenu_->setEnabled(!busy_&&!roll_->isEditing()&&(!performance_||!performance_->active()));
     exportMidi_->setEnabled(hasSong&&!busy_&&(!performance_||!performance_->active()));
     copyHandScore_->setEnabled(exportMidi_->isEnabled());
@@ -1604,15 +1685,13 @@ void MainWindow::updateEditActions() {
     createRange_->setEnabled(deleteRange_->isEnabled());
     addNote_->setEnabled(editable);
     deleteMode_->setEnabled(editable);deleteNote_->setEnabled(editable&&roll_->selectedSource()>=0);
-    deleteNote_->setText(roll_->selectedSources().size()>1?QString("删除 (%1)").arg(roll_->selectedSources().size()):"删除");
-    deleteNote_->setMinimumWidth(deleteNote_->fontMetrics().horizontalAdvance(deleteNote_->text())+24);
-    editorPanel_->setMinimumWidth(std::max(490,editorPanel_->layout()->minimumSize().width()));
-    setMinimumWidth(std::max(1120,centralWidget()->minimumSizeHint().width()));
+    editorTools_->setSelectionSize(roll_->selectedSources().size());
     undo_->setEnabled(editable&&sessions_[current_].historyCursor>0);
     redo_->setEnabled(editable&&sessions_[current_].historyCursor<sessions_[current_].history.size());
 }
-std::pair<double,double> MainWindow::selectedRange() const {
-    if(current_<0)return {0,0};const auto& s=sessions_[current_];const double duration=s.result?s.result->duration:0;
+std::pair<double,double> MainWindow::selectedRange(const Conversion* replacement) const {
+    if(current_<0)return {0,0};const auto& s=sessions_[current_];
+    const double duration=replacement?replacement->duration:s.result?s.result->duration:0;
     const double first=std::clamp(secondsAtTick(*s.song,s.settings,s.rangeFirst),0.0,duration);
     const double last=s.rangeLast<0?duration:std::clamp(secondsAtTick(*s.song,s.settings,s.rangeLast),first,duration);
     return {first,last};
@@ -1657,8 +1736,7 @@ void MainWindow::deleteRange(){
     s.rangeFirst=tickAtSeconds(*s.song,s.settings,std::min(first,s.result->duration));
     s.rangeLast=s.result->duration>0?tickAtSeconds(*s.song,s.settings,std::min(last,s.result->duration)):-1;
     TimelineState after{*s.song,s.edits,s.rangeFirst,s.rangeLast};
-    s.history.resize(s.historyCursor);s.history.emplace_back(std::move(before),std::move(after));
-    if(s.history.size()>256)s.history.erase(s.history.begin());s.historyCursor=s.history.size();
+    s.record({std::move(before),std::move(after)});
     pausePreview(true);refreshResult();position_=std::min(first,s.result->duration);roll_->setPlayhead(position_);refreshClock();
     status_->setText(QString("已删除 %1 秒片段，后续音符与变速点已前移；保留区间位置，超出曲尾时收回，可撤销。").arg(last-first,0,'f',2));
 }
@@ -1669,8 +1747,7 @@ void MainWindow::createRange(){
     TimelineState before{*s.song,s.edits,s.rangeFirst,s.rangeLast},after=before;
     try{insertBlankRange(after.song,after.edits,a,b);}catch(const std::exception& error){showWarning("无法创建空片段",QString::fromUtf8(error.what()));return;}
     after.first=a;after.last=b;*s.song=after.song;s.edits=after.edits;s.rangeFirst=a;s.rangeLast=b;
-    s.history.resize(s.historyCursor);s.history.emplace_back(std::move(before),std::move(after));
-    if(s.history.size()>256)s.history.erase(s.history.begin());s.historyCursor=s.history.size();
+    s.record({std::move(before),std::move(after)});
     recalculate();position_=first;roll_->setPlayhead(first,true);refreshClock();
     status_->setText(QString("已插入 %1 秒空片段，后续音符已后移；绿色区间覆盖新空白，可撤销。").arg(last-first,0,'f',2));
 }

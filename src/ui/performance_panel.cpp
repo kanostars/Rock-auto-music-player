@@ -1,19 +1,23 @@
 #include "performance_panel.h"
 #include "playback_icons.h"
 #include "theme.h"
+#include "workbench_area.h"
 #include "app/app_log.h"
 #include "app/preferences.h"
 #include <QCheckBox>
 #include <QComboBox>
+#include <QEvent>
 #include <QFormLayout>
 #include <QFileInfo>
 #include <QLabel>
 #include <QListWidget>
+#include <QPainter>
 #include <QPushButton>
 #include <QRandomGenerator>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTimer>
+#include <QVariantAnimation>
 #include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrentRun>
 #include <algorithm>
@@ -36,17 +40,67 @@ QString performanceStateName(PerformanceState state){
     return {};
 }
 }
+// Paint over the current row without changing the combo's margins, focus
+// policy or hit area. Animating this small rectangle avoids restyling the page.
+class OutputHighlight final:public QWidget {
+public:
+    explicit OutputHighlight(QWidget* parent):QWidget(parent){
+        setObjectName("performanceOutputHighlight");
+        setAttribute(Qt::WA_TransparentForMouseEvents);setAttribute(Qt::WA_NoSystemBackground);
+        hide();
+        pulse_.setDuration(720);pulse_.setLoopCount(2);
+        pulse_.setKeyValues({{0.,0.},{.5,1.},{1.,0.}});
+        pulse_.setEasingCurve(QEasingCurve::InOutSine);
+        connect(&pulse_,&QVariantAnimation::valueChanged,this,[this]{update();});
+    }
+    void pointTo(QWidget* target,bool animate=true){
+        pulse_.stop();pulse_.setCurrentTime(0);
+        if(target_)target_->removeEventFilter(this);
+        target_=target;
+        if(!target_){hide();return;}
+        target_->installEventFilter(this);
+        align();raise();show();update();
+        if(animate&&Theme::currentThemeId()!="high-contrast")pulse_.start();
+    }
+protected:
+    bool eventFilter(QObject* watched,QEvent* event) override{
+        if(watched==target_&&(event->type()==QEvent::Resize||event->type()==QEvent::Move))align();
+        return QWidget::eventFilter(watched,event);
+    }
+    void paintEvent(QPaintEvent*) override{
+        const double phase=pulse_.currentValue().toDouble();
+        const QColor amber=Preferences::instance().darkTheme()?QColor("#ffbd58"):QColor("#bd6900");
+        QPainter p(this);p.setRenderHint(QPainter::Antialiasing);
+        const auto box=QRectF(rect()).adjusted(pad+.75,pad+.75,-pad-.75,-pad-.75);
+        for(int r=pad;r>0;--r){
+            auto glow=amber;glow.setAlpha(qRound((1.-r/double(pad+1))*(35+100*phase)));
+            p.setPen(QPen(glow,1.4));p.drawRoundedRect(box.adjusted(-r,-r,r,r),6+r,6+r);
+        }
+        auto tint=amber;tint.setAlpha(qRound(8+24*phase));
+        p.setBrush(tint);p.setPen(QPen(amber,1.6+phase*.7));p.drawRoundedRect(box,6,6);
+    }
+private:
+    static constexpr int pad=6;
+    QPointer<QWidget> target_;
+    QVariantAnimation pulse_;
+    void align(){setGeometry(target_->geometry().adjusted(-pad,-pad,pad,pad));}
+};
+
 PerformancePanel::PerformancePanel(QWidget* parent):QWidget(parent){
     setObjectName("performancePanel");Theme::setStyle(this,"QWidget#performancePanel {background:white;}");
     auto* layout=new QVBoxLayout(this);layout->setContentsMargins(14,18,14,14);layout->setSpacing(12);
+    highlight_=new OutputHighlight(this);
     auto* heading=new QHBoxLayout;heading->addWidget(text("演奏输出","section"));heading->addStretch();
+    readiness_=text("待设置","muted");readiness_->setObjectName("outputReadiness");heading->addWidget(readiness_);
     layout->addLayout(heading);
-    auto* hint=text("共用工作台的曲目、音符、时间与已应用参数。设置 BPM、速度或按键时长后，请先应用转换设置。","muted");hint->setWordWrap(true);layout->addWidget(hint);
     auto addSelector=[&](const QString& name,const char* objectName,const char* refreshName,const char* statusName,const QString& refreshText,QComboBox*& combo,QPushButton*& refresh,QLabel*& status){
-        layout->addWidget(text(name,"section"));auto* row=new QHBoxLayout;
-        refresh=button(refreshText,refreshName);Theme::setStyle(refresh,"padding:7px 8px;");row->addWidget(refresh);
-        combo=new QComboBox;combo->setObjectName(objectName);combo->setMinimumWidth(80);combo->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+        auto* title=text(name,"section");layout->addWidget(title);auto* row=new QHBoxLayout;row->setSpacing(9);
+        combo=new WorkbenchComboBox;combo->setObjectName(objectName);combo->setMinimumWidth(80);combo->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+        combo->setPlaceholderText("请选择"+name);combo->setAccessibleName(name);title->setBuddy(combo);
         combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);combo->setEnabled(false);row->addWidget(combo,1);layout->addLayout(row);
+        refresh=button({},refreshName);refresh->setToolTip(refreshText);refresh->setAccessibleName(refreshText);
+        refresh->setIcon(playlistIcon(PlaylistIcon::Refresh));refresh->setIconSize({20,20});
+        refresh->setFixedSize(38,38);Theme::setStyle(refresh,"padding:0;");row->addWidget(refresh);
         status=text("尚未查找，请点击"+refreshText,"muted");status->setObjectName(statusName);status->setWordWrap(true);layout->addWidget(status);
         connect(combo,qOverload<int>(&QComboBox::currentIndexChanged),this,[this,combo,status,name](int index){
             combo->setToolTip(index>=0?combo->itemData(index,Qt::ToolTipRole).toString():QString());
@@ -66,6 +120,7 @@ PerformancePanel::PerformancePanel(QWidget* parent):QWidget(parent){
     connect(countdown_,qOverload<int>(&QSpinBox::valueChanged),this,&PerformancePanel::projectOptionsChanged);
     connect(activate_,&QCheckBox::toggled,this,&PerformancePanel::projectOptionsChanged);
     state_=text("请刷新并选择输出键盘和目标窗口。","muted");state_->setObjectName("performanceState");state_->setWordWrap(true);layout->addWidget(state_);
+    auto* hint=text("共用工作台的曲目、音符、时间与已应用参数。设置 BPM、速度或按键时长后，请先应用转换设置。","muted");hint->setWordWrap(true);layout->addWidget(hint);
     layout->addStretch();shortcutHint_=text({},"muted");shortcutHint_->setWordWrap(true);layout->addWidget(shortcutHint_);
     auto updateHint=[this]{auto& p=Preferences::instance();shortcutHint_->setText(p.shortcutText(ShortcutAction::PerformancePause)+" 暂停 / 继续 · "+p.shortcutText(ShortcutAction::PerformanceStop)+" 终止\n"+p.shortcutText(ShortcutAction::PerformancePrevious)+" 上一首 · "+p.shortcutText(ShortcutAction::PerformanceNext)+" 下一首\n"+p.shortcutText(ShortcutAction::MiniMode)+" 主窗口 / 小窗切换\n目标窗口离开前台时暂停。自动演奏期间锁定音符编辑，终止后恢复。\n测试按键已移至顶部的设置页面。");};
     updateHint();connect(&Preferences::instance(),&Preferences::shortcutsChanged,this,updateHint);
@@ -87,12 +142,20 @@ PerformancePanel::PerformancePanel(QWidget* parent):QWidget(parent){
     connect(removeSong_,&QPushButton::clicked,this,[this]{if(library_)emit songRemoveRequested(library_->currentRow());});
     connect(playMode_,&QPushButton::clicked,this,&PerformancePanel::cyclePlayMode);
     transportControls_=new QWidget(this);auto* transport=new QHBoxLayout(transportControls_);transport->setContentsMargins(0,0,0,0);transport->setSpacing(6);
-    previousSong_=button("上一首","previousPerformanceSong");nextSong_=button("下一首","nextPerformanceSong");start_=button("开始演奏","startPerformanceButton");
+    previousSong_=button({},"previousPerformanceSong");nextSong_=button({},"nextPerformanceSong");start_=button("开始演奏","startPerformanceButton");
+    previousSong_->setIcon(playlistIcon(PlaylistIcon::Previous));previousSong_->setAccessibleName("上一首");
+    nextSong_->setIcon(playlistIcon(PlaylistIcon::Next));nextSong_->setAccessibleName("下一首");
+    for(auto* action:{previousSong_,nextSong_}){
+        action->setIconSize({19,19});action->setFixedSize(35,35);Theme::setStyle(action,"padding:0;");
+    }
     auto updateTransportHints=[this]{auto& p=Preferences::instance();previousSong_->setToolTip("上一首（"+p.shortcutText(ShortcutAction::PerformancePrevious)+"）");nextSong_->setToolTip("下一首（"+p.shortcutText(ShortcutAction::PerformanceNext)+"）");};updateTransportHints();connect(&Preferences::instance(),&Preferences::shortcutsChanged,this,updateTransportHints);
     transport->addWidget(previousSong_);transport->addWidget(nextSong_);transport->addWidget(start_);
     connect(previousSong_,&QPushButton::clicked,this,[this]{navigateSong(true);});connect(nextSong_,&QPushButton::clicked,this,[this]{navigateSong(false);});
     connect(start_,&QPushButton::clicked,this,&PerformancePanel::startRequested);
     timer_=new QTimer(this);timer_->setInterval(16);connect(timer_,&QTimer::timeout,this,&PerformancePanel::updatePerformance);updateControls();
+}
+void PerformancePanel::setNavigationVisible(bool visible){
+    previousSong_->setVisible(visible);nextSong_->setVisible(visible);
 }
 void PerformancePanel::updatePlayMode(){
     const QStringList names{"顺序播放","单曲循环","随机播放","单曲播放（结束后停止）"};
@@ -113,11 +176,15 @@ bool PerformancePanel::ensureOutputReady(){
     else if(!song_||!result_)unavailable="请先导入并选择 MIDI 曲目。";
     if(!unavailable.isEmpty()){
         outputBlockedHint_=libraryBusy_||driverInspectionActive_?unavailable:QString();
-        guidedOutput_=0;state_->setText(unavailable);Theme::setStyle(state_,"color:#a77722;");emit statusChanged(unavailable);return false;
+        clearOutputSelectionGuide();state_->setText(unavailable);Theme::setStyle(state_,"color:#a77722;");emit statusChanged(unavailable);return false;
     }
     if(outputReady()){
-        if(guidedOutput_){state_->setText("输出已就绪，点击开始演奏。");Theme::setStyle(state_,"color:#16865a;");emit statusChanged(state_->text());}
-        guidedOutput_=0;return true;
+        if(guidedOutput_){
+            clearOutputSelectionGuide();
+            state_->setText("输出已就绪，点击开始演奏。");Theme::setStyle(state_,"color:#16865a;");emit statusChanged(state_->text());
+            start_->setFocus(Qt::OtherFocusReason);
+        }
+        return true;
     }
     const bool keyboard=keyboards_->currentIndex()<0;
     guidedOutput_=keyboard?1:2;
@@ -125,20 +192,29 @@ bool PerformancePanel::ensureOutputReady(){
     if(!attempted&&(keyboard?keyboards_:windows_)->count()==0)refreshDevices(keyboard);
     focusOutputSelection(keyboard);return false;
 }
+void PerformancePanel::clearOutputSelectionGuide(){
+    guidedOutput_=0;highlight_->pointTo(nullptr);
+}
 void PerformancePanel::focusOutputSelection(bool keyboard){
     auto* combo=keyboard?keyboards_:windows_;auto* refresh=keyboard?refreshKeyboards_:refreshWindows_;
     auto* status=keyboard?keyboardStatus_:windowStatus_;
-    const bool searching=(keyboard?keyboardWatcher_:windowWatcher_).isRunning();
+    const bool searching=!refresh->isEnabled();
     const QString name=keyboard?"输出键盘":"目标窗口";
     QString message;
     if(searching)message="正在查找"+name+"，完成后请手动选择。";
     else if(combo->count()>0)message="请选择"+name+"。";
     else message=keyboard?"未找到可用输出键盘，请检查连接及 Interception 驱动，再点击刷新键盘。":"未找到可用目标窗口，请打开游戏，再点击刷新窗口。";
-    state_->setText(message);Theme::setStyle(state_,"color:#bd4f5b;");
-    emit outputSelectionRequested(combo,message);emit statusChanged(message);
-    if(combo->isEnabled())combo->setFocus(Qt::OtherFocusReason);
-    else if(refresh->isEnabled())refresh->setFocus(Qt::OtherFocusReason);
-    else {status->setFocusPolicy(Qt::StrongFocus);status->setFocus(Qt::OtherFocusReason);}
+    if(combo->isEnabled()){
+        status->setText("空格展开列表，方向键选择，回车确认。");Theme::setStyle(status,"color:#a77722;");
+        state_->setText(keyboard&&windows_->currentIndex()<0?"选好键盘后，接着选择目标窗口。":"选好后，请再次点击「开始演奏」。");
+    }else state_->setText(message);
+    Theme::setStyle(state_,"color:#a77722;");
+    QWidget* target=searching||combo->isEnabled()?static_cast<QWidget*>(combo):refresh;
+    emit outputSelectionRequested(target,message);emit statusChanged(message);
+    highlight_->pointTo(target,!searching);
+    // A transient search message must not become a permanent Tab stop.
+    if(searching)status->setFocus(Qt::OtherFocusReason);
+    else target->setFocus(Qt::OtherFocusReason);
 }
 QString PerformancePanel::statusText() const{return state_->text();}
 void PerformancePanel::setLibrary(QListWidget* library){
@@ -200,11 +276,13 @@ void PerformancePanel::switchSong(int row,bool continuePlaying,bool preview){
     if(preview&&library_->currentRow()==row&&song_&&result_)emit previewStartRequested();
 }
 void PerformancePanel::setSong(std::shared_ptr<const Song> song,std::shared_ptr<const Conversion> result,const QString& path,const Settings& settings){
-    stopPerformance();const bool changed=song_!=song;song_=std::move(song);result_=std::move(result);settings_=settings;
+    const bool changed=song_!=song;
+    if(changed||running_||!previewPlaying_)stopPerformance();
+    song_=std::move(song);result_=std::move(result);settings_=settings;
     songName_=QFileInfo(path).fileName();
-    if(changed){position_=0;rangeStart_=0;rangeEnd_=-1;}
+    if(changed){clearOutputSelectionGuide();position_=0;rangeStart_=0;rangeEnd_=-1;}
     if(!song_||!result_){song_.reset();result_.reset();position_=0;state_->setText("曲目库为空，请导入 MIDI。");}
-    else if(changed&&!switchingSong_)state_->setText("请刷新并选择输出键盘和目标窗口。");
+    else if(changed&&!switchingSong_)state_->setText(outputReady()?"输出已就绪，点击开始演奏。":"请刷新并选择输出键盘和目标窗口。");
     setPreviewPosition(position_);updateControls();
 }
 void PerformancePanel::setPreviewPosition(double seconds){
@@ -220,6 +298,7 @@ void PerformancePanel::refreshDevices(bool keyboard) {
     auto* status=keyboard?keyboardStatus_:windowStatus_;
     {const QSignalBlocker blocker(combo);combo->clear();combo->setCurrentIndex(-1);}
     combo->setToolTip({});combo->setEnabled(false);refresh->setEnabled(false);
+    if(guidedOutput_==(keyboard?1:2))highlight_->pointTo(combo,false);
     Theme::setStyle(status,"color:#8397a3;");status->setText(keyboard?"正在查找键盘…":"正在查找窗口…");
     if(keyboard)emit keyboardDiscoveryActiveChanged(true);
     const auto query=keyboard?discoverKeyboards:discoverWindows;
@@ -254,7 +333,7 @@ void PerformancePanel::discoveryFinished(bool keyboard) {
     if(keyboard)emit keyboardDiscoveryActiveChanged(false);
     if(guidedOutput_==(keyboard?1:2)){
         if(isVisible()&&!libraryBusy_&&!driverInspectionActive_)focusOutputSelection(keyboard);
-        else guidedOutput_=0;
+        else clearOutputSelectionGuide();
     }
 }
 PerformancePanel::~PerformancePanel(){controller_.stop();}
@@ -274,6 +353,8 @@ void PerformancePanel::updateControls(){
     const int visualState=ready||running_?1:0;
     if(startVisualState_!=visualState){
         startVisualState_=visualState;
+        readiness_->setText(startVisualState_?"已就绪":"待设置");
+        Theme::setStyle(readiness_,startVisualState_?"color:#16865a;":"color:#627c8a;");
         Theme::setStyle(start_,visualState?
             "QPushButton {background:#16865a;border-color:#16865a;color:white;} QPushButton:hover {background:#126b48;} QPushButton:disabled {background:#f5f7f8;border-color:#e6edf0;color:#afbdc5;}":
             "QPushButton {background:#fbebed;border-color:#cf7580;color:#b64957;} QPushButton:hover {border-color:#b64957;} QPushButton:disabled {background:#fbebed;border-color:#cf7580;color:#b64957;}");

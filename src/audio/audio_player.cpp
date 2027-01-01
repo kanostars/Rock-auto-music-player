@@ -27,13 +27,11 @@ struct AudioPlayer::Impl {
     ma_device device{};
     bool initialized{};
     std::unique_ptr<HandpanMixer> mixer;
-    std::atomic<uint64_t> cursor{},end{};
     std::atomic<double> speed{1};
     std::atomic<float> volume{.6f};
     static void callback(ma_device* device,void* output,const void*,ma_uint32 frames) {
         auto& self=*static_cast<Impl*>(device->pUserData);
         self.mixer->render(static_cast<float*>(output),frames,self.volume.load(std::memory_order_relaxed));
-        self.cursor.store(self.mixer->cursor(),std::memory_order_relaxed);
     }
     ~Impl(){if(initialized)ma_device_uninit(&device);}
 };
@@ -53,15 +51,10 @@ bool AudioPlayer::play(const Song& song,const Conversion& result,double seconds,
     }
     try {
         if(!p.mixer)p.mixer=std::make_unique<HandpanMixer>(loadHandpanBank());
-        if(speed==1)p.mixer->prepare(song,result);
-        else {
-            auto timed=result;timed.duration/=speed;
-            for(auto& note:timed.notes){note.start/=speed;note.duration/=speed;}
-            p.mixer->prepare(song,timed);
-        }
+        p.mixer->prepare(song,result,speed);
         if(end>=0)p.mixer->limitEnd(end/speed);p.mixer->seek(seconds/speed);
     } catch(const std::exception& e){error=QString::fromUtf8(e.what());return false;}
-    p.speed.store(speed,std::memory_order_relaxed);p.cursor.store(p.mixer->cursor());p.end.store(p.mixer->endFrame());
+    p.speed.store(speed,std::memory_order_relaxed);
     if(!p.initialized) {
         auto config=ma_device_config_init(ma_device_type_playback);
         config.playback.format=ma_format_f32;config.playback.channels=2;config.sampleRate=audioRate;
@@ -79,9 +72,20 @@ bool AudioPlayer::play(const Song& song,const Conversion& result,double seconds,
     }
     error.clear();return true;
 }
+bool AudioPlayer::updatePreview(const Song& song,const Conversion& segment,QString& error){
+    if(!running()){error=QStringLiteral("试听设备已停止");return false;}
+    if(segment.conflicts>0){
+        error=QString("所选区间将出现 %1 处同键冲突").arg(segment.conflicts);
+        return false;
+    }
+    try{
+        impl_->mixer->queueSegment(song,segment,impl_->speed.load(std::memory_order_relaxed));
+    }catch(const std::exception& e){error=QString::fromUtf8(e.what());return false;}
+    error.clear();return true;
+}
 void AudioPlayer::pause(){if(impl_->initialized)ma_device_stop(&impl_->device);}
 void AudioPlayer::setVolume(float volume){impl_->volume.store(std::isfinite(volume)?std::clamp(volume,0.f,1.f):0.f,std::memory_order_relaxed);}
-double AudioPlayer::position() const{return double(impl_->cursor.load(std::memory_order_relaxed))/audioRate*impl_->speed.load(std::memory_order_relaxed);}
-bool AudioPlayer::finished() const{return impl_->cursor.load(std::memory_order_relaxed)>=impl_->end.load(std::memory_order_relaxed);}
+double AudioPlayer::position() const{return impl_->mixer?double(impl_->mixer->cursor())/audioRate*impl_->speed.load(std::memory_order_relaxed):0;}
+bool AudioPlayer::finished() const{return !impl_->mixer||impl_->mixer->cursor()>=impl_->mixer->endFrame();}
 bool AudioPlayer::running() const{return impl_->initialized&&ma_device_is_started(&impl_->device);}
 }

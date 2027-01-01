@@ -17,6 +17,7 @@ namespace rock {
 namespace {
 constexpr qint64 maxProjectBytes=128*1024*1024;
 constexpr int maxNotes=200000;
+constexpr int maxHistory=256;
 [[noreturn]] void invalid(const QString& text){throw std::runtime_error(text.toUtf8().constData());}
 QJsonObject object(const QJsonValue& v){if(!v.isObject())invalid("工程中的对象格式无效。");return v.toObject();}
 QJsonArray array(const QJsonValue& v,int limit){if(!v.isArray()||v.toArray().size()>limit)invalid("工程中的列表无效或超过限制。");return v.toArray();}
@@ -111,13 +112,20 @@ QJsonArray historyJson(const std::vector<ProjectHistoryEntry>& entries){
         history.append(o);
     }return history;
 }
+void appendHistory(std::vector<ProjectHistoryEntry>& history,ProjectHistoryEntry entry){
+    // Adjacent timeline edits can share the boundary both in a live session
+    // and when loading an existing project. The range may have changed too.
+    if(entry.before&&!history.empty()&&history.back().after&&*history.back().after==*entry.before)
+        entry.before=history.back().after;
+    history.push_back(std::move(entry));
+}
 std::vector<ProjectHistoryEntry> readHistory(const QJsonValue& v,int ppq,size_t tracks,size_t notes){
     std::vector<ProjectHistoryEntry> entries;size_t maxSource=notes;
-    for(const auto& item:array(v,256)){
+    for(const auto& item:array(v,maxHistory)){
         const auto o=object(item);ProjectHistoryEntry h;
         if(o.contains("before")||o.contains("after")){
             if(o.contains("changes"))invalid("工程撤销记录格式无效。");
-            h.before=readTimeline(o["before"]);h.after=readTimeline(o["after"]);
+            h=ProjectHistoryEntry(readTimeline(o["before"]),readTimeline(o["after"]));
             // Undo may precede a later manual track addition; the editor retains
             // those extra tracks and source IDs when restoring a timeline.
             if(h.before->song.tracks.size()>tracks||h.after->song.tracks.size()>tracks||
@@ -132,7 +140,8 @@ std::vector<ProjectHistoryEntry> readHistory(const QJsonValue& v,int ppq,size_t 
                 if(!c.contains("before")||!c.contains("after"))invalid("工程撤销记录不完整。");
                 if(!c["before"].isNull())e.before=readEdit(c["before"]);if(!c["after"].isNull())e.after=readEdit(c["after"]);h.changes.push_back(e);
             }
-        }entries.push_back(std::move(h));
+        }
+        appendHistory(entries,std::move(h));
     }
     for(const auto& h:entries)for(const auto& c:h.changes)if(c.source>=static_cast<int>(maxSource))invalid("工程撤销记录引用了不存在的音符。");
     return entries;
@@ -287,17 +296,55 @@ bool loadProject(const QString& path,ProjectState& output,QString& error,
     }catch(const std::exception& e){error=QString::fromUtf8(e.what());return false;}
     catch(...){error="导入工程时发生未知错误，当前工作台保留。";return false;}
 }
-QByteArray projectFingerprint(const ProjectState& state){
-    QJsonArray sessions;
-    for(size_t index=0;index<state.sessions.size();++index){
-        auto session=sessionJson(state.sessions[index]);
-        if(static_cast<int>(index)==state.current&&state.pendingSettings&&
-           settingsJson(*state.pendingSettings)!=settingsJson(state.sessions[index].settings))
-            session["pendingSettings"]=settingsJson(*state.pendingSettings);
-        sessions.append(session);
+bool ProjectHistoryEntry::operator==(const ProjectHistoryEntry& other) const {
+    auto same=[](const auto& a,const auto& b){return a==b||(a&&b&&*a==*b);};
+    return same(before,other.before)&&same(after,other.after)&&changes==other.changes;
+}
+
+void ProjectSession::record(ProjectHistoryEntry entry){
+    history.resize(historyCursor);
+    appendHistory(history,std::move(entry));
+    if(history.size()>maxHistory)history.erase(history.begin());
+    historyCursor=history.size();
+}
+
+void ProjectCheckpoint::reset(const std::vector<ProjectSession>& sessions,const ProjectOptions& options){
+    options_=options;
+    sessions_=sessions;
+    for(auto& saved:sessions_){
+        // Live songs are edited in place. Take one independent copy at the
+        // save point and do not retain the derived conversion or any UI state.
+        saved.song=std::make_shared<Song>(*saved.song);
+        saved.result.reset();
     }
-    const QJsonObject content{{"sessions",sessions},{"volume",state.volume},{"playMode",state.playMode},
-        {"countdown",state.countdown},{"activateTarget",state.activateTarget}};
-    return QCryptographicHash::hash(QJsonDocument(content).toJson(QJsonDocument::Compact),QCryptographicHash::Sha256);
+}
+
+bool ProjectCheckpoint::matches(const std::vector<ProjectSession>& sessions,const ProjectOptions& options) const {
+    if(options.volume!=options_.volume||options.playMode!=options_.playMode||
+       options.countdown!=options_.countdown||options.activateTarget!=options_.activateTarget||
+       sessions.size()!=sessions_.size())return false;
+
+    // Switching songs alone is a view change. A pending draft belongs to
+    // its song and only matters if it differs from the applied settings.
+    auto draftIndex=[](const ProjectOptions& o,const auto& songs){
+        return o.pendingSettings&&o.current>=0&&o.current<static_cast<int>(songs.size())&&
+               *o.pendingSettings!=songs[o.current].settings?o.current:-1;
+    };
+    const int draft=draftIndex(options,sessions);
+    if(draft!=draftIndex(options_,sessions_)||(draft>=0&&options.pendingSettings!=options_.pendingSettings))return false;
+
+    // Cheap comparisons first across the whole playlist. Include the redo
+    // branch: changing history at an unchanged cursor still affects the file.
+    for(size_t i=0;i<sessions.size();++i){
+        const auto& a=sessions[i];const auto& b=sessions_[i];
+        if(a.path!=b.path||a.rangeFirst!=b.rangeFirst||a.rangeLast!=b.rangeLast||
+           a.settings!=b.settings||a.historyCursor!=b.historyCursor||
+           a.history.size()!=b.history.size()||a.edits.size()!=b.edits.size())return false;
+    }
+    for(size_t i=0;i<sessions.size();++i){
+        const auto& a=sessions[i];const auto& b=sessions_[i];
+        if(a.history!=b.history||a.edits!=b.edits||*a.song!=*b.song)return false;
+    }
+    return true;
 }
 }

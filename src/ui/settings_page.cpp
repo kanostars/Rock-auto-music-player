@@ -160,6 +160,7 @@ SettingsPage::SettingsPage(QWidget* parent):QWidget(parent){
         column->addLayout(form);if(!help.isEmpty())column->addWidget(text(help,"muted"));sections->addWidget(group);
     };
     addGroup("fileShortcutGroup","文件与工程","在工作台与独立轨道窗口中使用。",{ShortcutAction::ExportMidi,ShortcutAction::SaveProject,ShortcutAction::ExportProject,ShortcutAction::ImportMidi,ShortcutAction::ImportProject});
+    addGroup("layoutShortcutGroup","工作台布局","播放栏也可在独立轨道窗口中切换。",{ShortcutAction::ToggleLibrary,ShortcutAction::ToggleParameters,ShortcutAction::ToggleTransport});
     addGroup("editingShortcutGroup","试听与音符编辑","音符编辑需轨道焦点；试听不会打断文字输入。",{ShortcutAction::Preview,ShortcutAction::Undo,ShortcutAction::Redo,ShortcutAction::RedoAlternate,ShortcutAction::SelectAll,ShortcutAction::DeleteNotes},"音符复制 Ctrl+C、剪切 Ctrl+X、粘贴 Ctrl+V 为固定操作；Ctrl / Shift 多选、Ctrl + 滚轮缩放保持固定。");
     addGroup("trackShortcutGroup","轨道与区间","音高与区间操作需轨道焦点；全屏适用于独立轨道窗口。",{ShortcutAction::PitchUp,ShortcutAction::PitchDown,ShortcutAction::CancelEdit,ShortcutAction::Fullscreen,ShortcutAction::RangeLeftToPlayhead,ShortcutAction::RangeRightToPlayhead});
     addGroup("globalShortcutGroup","全局演奏","切换到其他窗口后仍可使用。",{ShortcutAction::PerformancePause,ShortcutAction::PerformanceStop,ShortcutAction::PerformancePrevious,ShortcutAction::PerformanceNext,ShortcutAction::MiniMode},"可用 F1～F24，或 Ctrl / Alt 加字母、数字（可加 Shift）。暂停 / 继续、终止仅在演奏会话中生效，且不能为空。");sections->addStretch();

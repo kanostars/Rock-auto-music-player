@@ -11,6 +11,8 @@ public:
     ~AudioPlayer();
     // Positions remain in the conversion's timeline; speed changes strike timing, not sample pitch.
     bool play(const Song& song,const Conversion& result,double seconds,QString& error,double end=-1,double speed=1,bool allowConflicts=false);
+    // Replace a bounded workbench preview at the current audio cursor.
+    bool updatePreview(const Song& song,const Conversion& segment,QString& error);
     void pause();
     void setVolume(float volume);
     double position() const;

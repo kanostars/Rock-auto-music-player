@@ -15,6 +15,7 @@ class QTimer;
 class QListWidget;
 
 namespace rock {
+    class OutputHighlight;
     // Output controls and playlist scheduling; the workbench owns the only score and timeline.
     class PerformancePanel : public QWidget {
         Q_OBJECT
@@ -76,6 +77,7 @@ namespace rock {
 
         QWidget *playlistControls() const { return playlistControls_; }
         QWidget *transportControls() const { return transportControls_; }
+        void setNavigationVisible(bool visible);
     signals:
         void startRequested();
 
@@ -103,6 +105,8 @@ namespace rock {
 
     private:
         QLabel *state_{}, *keyboardStatus_{}, *windowStatus_{};
+        QLabel *readiness_{};
+        OutputHighlight* highlight_{};
         QSpinBox *countdown_{};
         QFutureWatcher<DiscoveryResult> keyboardWatcher_, windowWatcher_;
         QComboBox *keyboards_{}, *windows_{};
@@ -151,6 +155,7 @@ namespace rock {
         void discoveryFinished(bool);
 
         void focusOutputSelection(bool keyboard);
+        void clearOutputSelectionGuide();
 
     };
 }

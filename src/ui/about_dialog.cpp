@@ -84,10 +84,7 @@ AboutDialog::AboutDialog(QWidget* parent):QDialog(parent) {
     heading->addWidget(text("桌面手碟演奏与 MIDI 创作工具",nullptr,"muted"));
     auto* versionRow=new QHBoxLayout;
     versionRow->setSpacing(14);
-    auto version=QCoreApplication::applicationVersion().trimmed();
-    if(version.isEmpty())version="开发版本";
-    else if(!version.startsWith('v',Qt::CaseInsensitive))version.prepend('v');
-    versionRow->addWidget(text("当前版本："+version,"aboutVersionLabel"));
+    versionRow->addWidget(text("当前版本："+versionLabel(),"aboutVersionLabel"));
     versionRow->addStretch();
     versionRow->addWidget(text(QString("Qt %1 · %2").arg(QString::fromLatin1(qVersion()),QSysInfo::currentCpuArchitecture()),"aboutRuntimeLabel","muted"));
     heading->addLayout(versionRow);

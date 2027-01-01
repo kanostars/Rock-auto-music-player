@@ -1,4 +1,6 @@
 #include "main_window.h"
+#include "workbench_area.h"
+#include "track_picker.h"
 #include "guide_overlay.h"
 #include "help_guide.h"
 #include "appearance_settings.h"
@@ -28,7 +30,6 @@
 #include <QSet>
 #include <QSlider>
 #include <QTabWidget>
-#include <QTreeWidget>
 #include <algorithm>
 
 namespace rock {
@@ -111,10 +112,16 @@ QWidget* MainWindow::prepareGuideTarget(const QString& key){
             if(appearance)target=appearance->findChild<QWidget*>(name);
         }
     }else{
-        if(key=="pitchSettings"||key=="rhythmSettings"||key=="applySettings")tabs_->setCurrentIndex(0);
+        if(key=="songLibrary")workspace_->reveal(WorkbenchArea::Library);
+        else if(key=="pitchSettings"||key=="rhythmSettings"||key=="applySettings"||key=="performance"){
+            workspace_->reveal(WorkbenchArea::Parameters);
+            tabs_->setCurrentIndex(key=="performance"?2:0);
+        }else workspace_->dismissDrawer();
+        if(key=="preview"||key=="seek")workspace_->reveal(WorkbenchArea::Transport);
         if(key=="importMidi")target=import_;
+        else if(key=="layout")target=workspace_->switches();
         else if(key=="songLibrary")target=library_;
-        else if(key=="tracks")target=tracks_;
+        else if(key=="tracks")target=filter_;
         else if(key=="pitchSettings")target=octaveMode_;
         else if(key=="rhythmSettings")target=tempoMode_;
         else if(key=="applySettings")target=apply_;
@@ -124,7 +131,7 @@ QWidget* MainWindow::prepareGuideTarget(const QString& key){
         else if(key=="preview")target=play_;
         else if(key=="seek")target=clock_;
         else if(key=="practice")target=practiceButton_;
-        else if(key=="performance"){tabs_->setCurrentIndex(2);target=performance_;}
+        else if(key=="performance")target=performance_;
         else if(key=="project")target=projectMenu_;
     }
     if(!target)return nullptr;

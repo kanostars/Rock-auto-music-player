@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(RockAutoMusicPlay VERSION 1.2.6 LANGUAGES C CXX)
+project(RockAutoMusicPlay VERSION 1.2.7 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -34,6 +34,9 @@ set_target_properties(rock_audio PROPERTIES AUTOMOC OFF AUTORCC ON)
 target_link_libraries(rock_audio PUBLIC rock_core Qt6::Core PRIVATE miniaudio)
 add_library(rock_ui src/ui/main_window.cpp src/ui/main_window.h
     src/ui/main_window_guide.cpp
+    src/ui/workbench_area.cpp src/ui/workbench_area.h
+    src/ui/editor_header.cpp src/ui/editor_header.h
+    src/ui/track_picker.cpp src/ui/track_picker.h
     src/ui/help_guide.cpp src/ui/help_guide.h
     src/ui/guide_overlay.cpp src/ui/guide_overlay.h
     src/app/preferences.cpp src/app/preferences.h
@@ -85,3 +88,7 @@ target_link_libraries(RockAutoMusicPlay PRIVATE rock_ui)
 target_compile_definitions(RockAutoMusicPlay PRIVATE ROCK_APP_VERSION="${PROJECT_VERSION}")
 include(cmake/DeployRuntime.cmake)
 rock_deploy_runtime(RockAutoMusicPlay TRUE)
+
+if(BUILD_TESTING)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/tests/local.cmake" OPTIONAL)
+endif()

@@ -1,6 +1,5 @@
 #pragma once
 #include "core/music.h"
-#include <QByteArray>
 #include <QList>
 #include <QString>
 #include <functional>
@@ -8,14 +7,27 @@
 #include <optional>
 
 namespace rock {
-struct ProjectEditChange {int source{};std::optional<NoteEdit> before,after;};
-struct ProjectTimelineState {Song song;NoteEdits edits;int first{},last{-1};};
+struct ProjectEditChange {
+    int source{};
+    std::optional<NoteEdit> before,after;
+    bool operator==(const ProjectEditChange&) const = default;
+};
+struct ProjectTimelineState {
+    Song song;
+    NoteEdits edits;
+    int first{},last{-1};
+    bool operator==(const ProjectTimelineState&) const = default;
+};
 struct ProjectHistoryEntry {
-    std::vector<ProjectEditChange> changes;
-    std::optional<ProjectTimelineState> before,after;
+    // Saved checkpoints and undo/redo share these immutable payloads.
+    QList<ProjectEditChange> changes;
+    std::shared_ptr<const ProjectTimelineState> before,after;
     ProjectHistoryEntry()=default;
-    ProjectHistoryEntry(std::vector<ProjectEditChange> c):changes(std::move(c)){}
-    ProjectHistoryEntry(ProjectTimelineState b,ProjectTimelineState a):before(std::move(b)),after(std::move(a)){}
+    ProjectHistoryEntry(QList<ProjectEditChange> c):changes(std::move(c)){}
+    ProjectHistoryEntry(ProjectTimelineState b,ProjectTimelineState a)
+        :before(std::make_shared<const ProjectTimelineState>(std::move(b))),
+         after(std::make_shared<const ProjectTimelineState>(std::move(a))){}
+    bool operator==(const ProjectHistoryEntry&) const;
 };
 struct ProjectSession {
     QString path;
@@ -26,16 +38,20 @@ struct ProjectSession {
     std::vector<ProjectHistoryEntry> history;
     size_t historyCursor{};
     int rangeFirst{},rangeLast{-1};
+    void record(ProjectHistoryEntry entry);
 };
-struct ProjectState {
-    std::vector<ProjectSession> sessions;
+struct ProjectOptions {
     int current{-1};
-    double position{},zoom{80};
-    int volume{60},trackFilter{-1},tab{},horizontalScroll{},verticalScroll{},playMode{3};
+    int volume{60},playMode{3};
     int countdown{5};bool activateTarget{true};
+    std::optional<Settings> pendingSettings;
+};
+struct ProjectState : ProjectOptions {
+    std::vector<ProjectSession> sessions;
+    double position{},zoom{80};
+    int trackFilter{-1},tab{},horizontalScroll{},verticalScroll{};
     std::vector<int> selectedSources;
     QList<int> splitterSizes;
-    std::optional<Settings> pendingSettings;
 };
 enum class ProjectStorage {Embedded,Linked};
 enum class MissingMidiAction {Locate,Skip,Cancel};
@@ -49,5 +65,14 @@ bool saveProject(const QString& path,const ProjectState&,ProjectStorage,QString&
 bool loadProject(const QString& path,ProjectState& output,QString& error,
                  const std::function<MissingMidiResolution(const QString&)>& locateMissing={},
                  ProjectLoadInfo* info=nullptr);
-QByteArray projectFingerprint(const ProjectState&);
+// Compare live content directly to the last successful save/load. No JSON,
+// selection, scroll position or playback cursor is needed for a dirty check.
+class ProjectCheckpoint {
+public:
+    void reset(const std::vector<ProjectSession>& sessions,const ProjectOptions& options);
+    bool matches(const std::vector<ProjectSession>& sessions,const ProjectOptions& options) const;
+private:
+    ProjectOptions options_;
+    std::vector<ProjectSession> sessions_;
+};
 }
